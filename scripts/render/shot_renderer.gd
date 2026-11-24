@@ -77,7 +77,7 @@ func shot_chunks(vp: PackedFloat64Array, target: Vector3, distance: float) -> Ar
 		var b: Vector4 = rows[d[1]]
 		var s: float = d[2]
 		planes.append(Vector4(a.x + s * b.x, a.y + s * b.y, a.z + s * b.z, a.w + s * b.w))
-	var reach := minf(distance + 64.0, 1200.0)
+	var reach := minf(distance + 64.0, 664.0)
 	var out: Array[Vector2i] = []
 	var cx0 := floori((target.x - reach) / 16.0)
 	var cx1 := floori((target.x + reach) / 16.0)

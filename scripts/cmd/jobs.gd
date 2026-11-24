@@ -87,6 +87,15 @@ static func watch(args: Args) -> int:
 	if api_port > 0:
 		var api := ShotApi.new()
 		api.pool = pool
+		var api_token := OS.get_environment("TORO_API_TOKEN")
+		if api_token == "" and args.has("api-token-file"):
+			var af := FileAccess.open(args.text("api-token-file"), FileAccess.READ)
+			if af != null:
+				api_token = af.get_as_text().strip_edges()
+		if api_token == "":
+			Term.say("warning: --api-port without a token (TORO_API_TOKEN or --api-token-file): render API is unauthenticated")
+		else:
+			api.api_token = api_token
 		if not api.start(api_port):
 			return 1
 		job.api = api

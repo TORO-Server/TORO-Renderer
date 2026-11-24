@@ -35,6 +35,7 @@ func _initialize() -> void:
 	_test_dirty_feed()
 	_test_watch_flood()
 	_test_shot_ordering()
+	_test_api_validation()
 	print("%d checks, %d failed" % [_checks, _fails])
 	quit(1 if _fails > 0 else 0)
 
@@ -861,3 +862,19 @@ func _test_shot_ordering() -> void:
 	var chunks: Array[Vector2i] = [Vector2i(0, 0), Vector2i(10, 0), Vector2i(3, 0)]
 	var ordered := ShotRenderer.sort_far_to_near(chunks, Vector3(0.0, 70.0, 0.0))
 	_eq("shot chunks sorted far to near", ordered, [Vector2i(10, 0), Vector2i(3, 0), Vector2i(0, 0)])
+
+
+func _test_api_validation() -> void:
+	_ok("const_eq matches identical strings", DirtyFeed.const_eq("abc123", "abc123"))
+	_eq("const_eq rejects different strings", DirtyFeed.const_eq("abc123", "abc124"), false)
+	_eq("const_eq rejects different lengths", DirtyFeed.const_eq("abc", "abcd"), false)
+
+	var api := ShotApi.new()
+	var d := MapDef.new()
+	d.name = "main"
+	d.id = 1
+	api.register(d)
+	_eq("bad width type rejected", api._render({"map": "main", "width": "100", "height": 100})["status"], 400)
+	_eq("excessive distance rejected", api._render({"map": "main", "width": 64, "height": 64, "camera": {"distance": 5000}})["status"], 400)
+	_eq("bad adjust_height type rejected", api._render({"map": "main", "width": 64, "height": 64, "adjust_height": "yes"})["status"], 400)
+	_eq("bad camera type rejected", api._render({"map": "main", "width": 64, "height": 64, "camera": "bad"})["status"], 400)

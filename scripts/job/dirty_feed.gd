@@ -81,7 +81,10 @@ func poll() -> void:
 				while peer.get_available_packet_count() > 0:
 					c["last_rx"] = now
 					_message(c, peer.get_packet().get_string_from_utf8())
-				if c["authed"] and now - int(c.get("last_rx", now)) > AUTH_IDLE_MSEC:
+				if not c["authed"] and now > int(c["deadline"]):
+					peer.close(1008, "auth timeout")
+					c["closing_since"] = now
+				elif c["authed"] and now - int(c.get("last_rx", now)) > AUTH_IDLE_MSEC:
 					peer.close(1000, "idle")
 					c["closing_since"] = now
 				alive.append(c)
@@ -107,7 +110,7 @@ func _message(c: Dictionary, text: String) -> void:
 	if not (msg is Dictionary):
 		return
 	if not c["authed"]:
-		if msg.get("t") is String and msg["t"] == "auth" and msg.get("token") is String and msg["token"] == _token:
+		if msg.get("t") is String and msg["t"] == "auth" and msg.get("token") is String and const_eq(msg["token"], _token):
 			c["authed"] = true
 		else:
 			_auth_rejected += 1
@@ -198,6 +201,15 @@ func received_counts() -> Array:
 	_received_messages = 0
 	_received_chunks = 0
 	return out
+
+
+static func const_eq(a: String, b: String) -> bool:
+	var ha := a.sha256_buffer()
+	var hb := b.sha256_buffer()
+	var diff := 0
+	for i in 32:
+		diff |= ha[i] ^ hb[i]
+	return diff == 0 and a.length() == b.length()
 
 
 ## Connections that completed the token check.

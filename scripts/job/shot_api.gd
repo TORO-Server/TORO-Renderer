@@ -16,14 +16,20 @@ extends RefCounted
 const MAX_HEAD := 16384
 const MAX_BODY := 65536
 const MAX_DIM := 4096
+const MAX_DISTANCE := 600.0
+const MAX_SHOT_CHUNKS := 8192
+const MAX_CONNS := 16
+const MAX_QUEUE := 16
 const CACHE_TTL := 10.0
 const FAILED_CACHE_TTL := 60.0
 const CACHE_MAX := 32
 const NORMALS_PER_STEP := 2
 const CONN_TIMEOUT := 30.0
+const QUEUED_TIMEOUT := 60.0
 
 var pool: RendererPool
 var maps: Array = []  # of MapDef
+var api_token := ""
 
 var _server := TCPServer.new()
 var _conns := {}  # StreamPeerTCP -> {"state", "buf", "need", "out", "touched"}
@@ -57,7 +63,10 @@ func poll() -> void:
 	while _server.is_connection_available():
 		var c := _server.take_connection()
 		if c != null:
-			_conns[c] = {"state": "head", "buf": PackedByteArray(), "need": 0, "out": PackedByteArray(), "touched": Time.get_unix_time_from_system()}
+			if _conns.size() >= MAX_CONNS:
+				c.disconnect_from_host()
+			else:
+				_conns[c] = {"state": "head", "buf": PackedByteArray(), "need": 0, "out": PackedByteArray(), "touched": Time.get_unix_time_from_system()}
 	for c in _conns.keys():
 		_step(c)
 
@@ -91,24 +100,25 @@ func _step(c: StreamPeerTCP) -> void:
 		_conns.erase(c)
 		return
 	var st: Dictionary = _conns[c]
-	# "queued" is exempt: the caller waits for the render step on purpose, its own
-	# client-side timeout is the bound there
-	if Time.get_unix_time_from_system() - float(st["touched"]) > CONN_TIMEOUT and st["state"] != "write" and st["state"] != "queued":
+	var age := Time.get_unix_time_from_system() - float(st["touched"])
+	if (st["state"] == "queued" and age > QUEUED_TIMEOUT) or (st["state"] != "write" and st["state"] != "queued" and age > CONN_TIMEOUT):
 		c.disconnect_from_host()
 		_conns.erase(c)
 		return
 	var avail := c.get_available_bytes()
-	if avail > 0:
-		# get_partial_data: get_data reports ERR_FILE_EOF for a short read and the bytes
-		# would be dropped; a request usually arrives in fragments smaller than the ask.
-		# The buffer is assigned back because a PackedByteArray read out of a Dictionary
-		# is copy-on-write: appending to the copy would never grow the stored buffer.
-		var got := c.get_partial_data(mini(avail, MAX_BODY + MAX_HEAD))
-		if not (got[1] as PackedByteArray).is_empty():
-			st["touched"] = Time.get_unix_time_from_system()
-			var grown: PackedByteArray = st["buf"]
-			grown.append_array(got[1])
-			st["buf"] = grown
+	if avail > 0 and (st["state"] == "head" or st["state"] == "body"):
+		var max_cap := MAX_HEAD + 4 if st["state"] == "head" else int(st["need"])
+		var cur_buf: PackedByteArray = st["buf"]
+		var room := maxi(0, max_cap - cur_buf.size())
+		if room > 0:
+			var got := c.get_partial_data(mini(avail, room))
+			if not (got[1] as PackedByteArray).is_empty():
+				st["touched"] = Time.get_unix_time_from_system()
+				cur_buf.append_array(got[1])
+				st["buf"] = cur_buf
+		elif st["state"] == "head":
+			_reply(c, st, 431, {"error": "headers too large"})
+			return
 	if st["state"] == "head":
 		var buf: PackedByteArray = st["buf"]
 		var end := _find_header_end(buf)
@@ -149,13 +159,34 @@ func _on_headers(c: StreamPeerTCP, st: Dictionary, head_end: int) -> void:
 	var method := parts[0]
 	var path := parts[1]
 	var length := 0
+	var seen_length := false
+	var supplied_token := ""
 	for ln in lines.slice(1):
 		var kv := ln.split(":", true, 1)
-		if kv.size() == 2 and kv[0].strip_edges().to_lower() == "content-length":
-			length = int(kv[1].strip_edges())
+		if kv.size() != 2:
+			continue
+		var k := kv[0].strip_edges().to_lower()
+		var v := kv[1].strip_edges()
+		if k == "transfer-encoding":
+			_reply(c, st, 400, {"error": "transfer-encoding not supported"})
+			return
+		elif k == "content-length":
+			if seen_length or not v.is_valid_int():
+				_reply(c, st, 400, {"error": "invalid content-length"})
+				return
+			seen_length = true
+			length = int(v)
+		elif k == "x-api-token":
+			supplied_token = v
+		elif k == "authorization" and v.to_lower().begins_with("bearer "):
+			if supplied_token == "":
+				supplied_token = v.substr(7).strip_edges()
 	st["buf"] = (st["buf"] as PackedByteArray).slice(head_end)
 	if method == "GET" and path == "/v1/health":
 		_reply_raw(c, st, 204, PackedByteArray())
+		return
+	if api_token != "" and not DirtyFeed.const_eq(supplied_token, api_token):
+		_reply(c, st, 401, {"error": "unauthorized"})
 		return
 	if method == "GET" and path == "/v1/maps":
 		var list := []
@@ -182,6 +213,10 @@ func _on_body(c: StreamPeerTCP, st: Dictionary) -> void:
 	if not parsed is Dictionary:
 		_reply(c, st, 400, {"error": "request is not a JSON object"})
 		return
+	var prio_raw = parsed.get("priority", "normal")
+	if not prio_raw is String or (prio_raw != "normal" and prio_raw != "high"):
+		_reply(c, st, 400, {"error": "invalid priority"})
+		return
 	var key := JSON.stringify(parsed)
 	var hit = _cache.get(key)
 	if hit != null:
@@ -189,7 +224,10 @@ func _on_body(c: StreamPeerTCP, st: Dictionary) -> void:
 		if Time.get_unix_time_from_system() - float(hit["at"]) <= ttl:
 			_reply_raw(c, st, int(hit.get("status", 200)), hit["body"])
 			return
-	_queue.append({"conn": c, "params": parsed, "priority": str(parsed.get("priority", "normal")), "key": key})
+	if _queue.size() >= MAX_QUEUE:
+		_reply(c, st, 503, {"error": "queue full"})
+		return
+	_queue.append({"conn": c, "params": parsed, "priority": prio_raw, "key": key})
 
 
 func _answer(job: Dictionary) -> void:
@@ -218,51 +256,115 @@ func _reply_raw(c: StreamPeerTCP, st: Dictionary, status: int, body: PackedByteA
 	st["state"] = "write"
 
 
-static func _vec3(v: Variant, fallback: Vector3) -> Vector3:
-	if v is Array and v.size() == 3:
+static func _is_num(v: Variant) -> bool:
+	return (v is int) or (v is float and is_finite(v))
+
+
+static func _int_val(v: Variant) -> Variant:
+	if v is int:
+		return v
+	if v is float and is_finite(v) and v == floorf(v) and v >= -2147483648.0 and v <= 2147483647.0:
+		return int(v)
+	return null
+
+
+static func _vec3(v: Variant, fallback: Vector3) -> Variant:
+	if v == null:
+		return fallback
+	if v is Array and v.size() == 3 and _is_num(v[0]) and _is_num(v[1]) and _is_num(v[2]):
 		return Vector3(float(v[0]), float(v[1]), float(v[2]))
-	return fallback
+	return null
+
+
+static func _bad(msg: String) -> Dictionary:
+	return {"status": 400, "body": JSON.stringify({"error": msg}).to_utf8_buffer()}
 
 
 ## Renders one request; returns {"status", "body"} with the API response as bytes.
 func _render(params: Dictionary) -> Dictionary:
-	var def := _find_map(str(params.get("map", "")))
+	var map_raw = params.get("map")
+	if not map_raw is String:
+		return _bad("unknown map")
+	var def := _find_map(map_raw)
 	if def == null:
-		return {"status": 400, "body": JSON.stringify({"error": "unknown map"}).to_utf8_buffer()}
-	var width := int(params.get("width", 0))
-	var height := int(params.get("height", 0))
+		return _bad("unknown map")
+	var w_val = _int_val(params.get("width"))
+	var h_val = _int_val(params.get("height"))
+	if w_val == null or h_val == null:
+		return _bad("width/height must be integers")
+	var width: int = w_val
+	var height: int = h_val
 	if width < 16 or height < 16 or width > MAX_DIM or height > MAX_DIM:
-		return {"status": 400, "body": JSON.stringify({"error": "width/height out of range"}).to_utf8_buffer()}
-	var sr := pool.shot_renderer(def.region_dir)
-	if sr == null:
-		return {"status": 500, "body": JSON.stringify({"error": "renderer unavailable"}).to_utf8_buffer()}
-	var bg = params.get("background")
-	if bg is Array and bg.size() >= 3:
-		sr.background = Color(float(bg[0]) / 255.0, float(bg[1]) / 255.0, float(bg[2]) / 255.0, (float(bg[3]) / 255.0) if bg.size() >= 4 else 1.0)
-	else:
-		sr.background = Color(0, 0, 0, 0)
-	sr.min_y = def.min_y
-	sr.max_y = def.max_y
-	var cam_raw = params.get("camera")
-	var cam_in: Dictionary = cam_raw if cam_raw is Dictionary else {}
-	var adjust: bool = params.get("adjust_height", cam_in.get("adjust_height", true))
+		return _bad("width/height out of range")
+	var bg_col := Color(0, 0, 0, 0)
+	if params.has("background") and params["background"] != null:
+		var bg = params["background"]
+		if not bg is Array or bg.size() < 3 or bg.size() > 4:
+			return _bad("invalid background")
+		for comp in bg:
+			if not _is_num(comp) or float(comp) < 0.0 or float(comp) > 255.0:
+				return _bad("invalid background")
+		bg_col = Color(float(bg[0]) / 255.0, float(bg[1]) / 255.0, float(bg[2]) / 255.0, (float(bg[3]) / 255.0) if bg.size() >= 4 else 1.0)
+	var cam_raw = params.get("camera", {})
+	if cam_raw == null:
+		cam_raw = {}
+	if not cam_raw is Dictionary:
+		return _bad("camera must be an object")
+	var cam_in: Dictionary = cam_raw
+	var adj_raw = params.get("adjust_height", cam_in.get("adjust_height", true))
+	if not adj_raw is bool:
+		return _bad("adjust_height must be a boolean")
+	var adjust: bool = adj_raw
+	var fov_raw = cam_in.get("fov", ShotCamera.DEFAULT_FOV)
+	if not _is_num(fov_raw) or float(fov_raw) < 1.0 or float(fov_raw) > 170.0:
+		return _bad("fov out of range")
+	var fov := float(fov_raw)
 	var aspect := float(width) / float(height)
 	var cam: Dictionary
 	var target: Vector3
 	if cam_in.has("eye"):
-		target = _vec3(cam_in.get("look_at", cam_in.get("target")), Vector3.ZERO)
-		var eye := _vec3(cam_in.get("eye"), Vector3.ZERO)
-		cam = ShotCamera.from_eye(eye, target, aspect, float(cam_in.get("fov", ShotCamera.DEFAULT_FOV)))
+		var tgt_v = _vec3(cam_in.get("look_at", cam_in.get("target")), Vector3.ZERO)
+		var eye_v = _vec3(cam_in.get("eye"), Vector3.ZERO)
+		if tgt_v == null or eye_v == null:
+			return _bad("invalid camera vectors")
+		target = tgt_v
+		var eye: Vector3 = eye_v
+		if eye.distance_to(target) > MAX_DISTANCE:
+			return _bad("camera distance out of range")
+		cam = ShotCamera.from_eye(eye, target, aspect, fov)
 	else:
-		target = _vec3(cam_in.get("target"), Vector3(0, 70, 0))
-		var distance := float(cam_in.get("distance", 120.0))
-		var rotation := float(cam_in.get("rotation", 0.0))
-		var angle := float(cam_in.get("angle", 0.75))
+		var tgt_v = _vec3(cam_in.get("target"), Vector3(0, 70, 0))
+		if tgt_v == null:
+			return _bad("invalid camera target")
+		target = tgt_v
+		var dist_raw = cam_in.get("distance", 120.0)
+		var rot_raw = cam_in.get("rotation", 0.0)
+		var ang_raw = cam_in.get("angle", 0.75)
+		if not _is_num(dist_raw) or not _is_num(rot_raw) or not _is_num(ang_raw):
+			return _bad("invalid camera parameters")
+		var distance := float(dist_raw)
+		if distance <= 0.0 or distance > MAX_DISTANCE:
+			return _bad("camera distance out of range")
+		var rotation := float(rot_raw)
+		var angle := float(ang_raw)
+		var sr_pre := pool.shot_renderer(def.region_dir) if pool != null else null
+		if sr_pre == null:
+			return {"status": 500, "body": JSON.stringify({"error": "renderer unavailable"}).to_utf8_buffer()}
+		sr_pre.min_y = def.min_y
+		sr_pre.max_y = def.max_y
 		if adjust:
-			target = sr.effective_target(target, distance, rotation, angle)
-		cam = ShotCamera.orbit(target, distance, rotation, angle, aspect, float(cam_in.get("fov", ShotCamera.DEFAULT_FOV)))
+			target = sr_pre.effective_target(target, distance, rotation, angle)
+		cam = ShotCamera.orbit(target, distance, rotation, angle, aspect, fov)
+	var sr := pool.shot_renderer(def.region_dir) if pool != null else null
+	if sr == null:
+		return {"status": 500, "body": JSON.stringify({"error": "renderer unavailable"}).to_utf8_buffer()}
+	sr.background = bg_col
+	sr.min_y = def.min_y
+	sr.max_y = def.max_y
 	var dist := (cam["eye"] as Vector3).distance_to(cam["target"])
 	var chunks := sr.shot_chunks(cam["vp"], cam["target"], dist)
+	if chunks.size() > MAX_SHOT_CHUNKS:
+		return {"status": 422, "body": JSON.stringify({"error": "too_many_chunks"}).to_utf8_buffer()}
 	var t0 := Time.get_ticks_usec()
 	var img := sr.render_shot(cam, width, height, chunks)
 	var ms := (Time.get_ticks_usec() - t0) / 1000.0
