@@ -71,13 +71,16 @@ static func build(region_dir: String) -> ScanCache:
 
 func _scan_region(i: int) -> void:
 	var info: Array = _files[i]
+	var region_dir: String = info[2].get_base_dir()
+	var rx: int = info[0]
+	var rz: int = info[1]
 	var rg := WorldReader.read_region(info[2])
 	var out := PackedInt32Array()
 	var skipped := 0
 	if rg.size() >= 8192:
 		for lz in 32:
 			for lx in 32:
-				var raw := WorldReader.raw_chunk(rg, lx, lz)
+				var raw := WorldReader.raw_chunk(rg, lx, lz, region_dir, rx * 32 + lx, rz * 32 + lz)
 				if raw.is_empty():
 					# the location entry says a chunk is stored here but it could not be read
 					# (broken compression, or a chunk the game moved to an external file)

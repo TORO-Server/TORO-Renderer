@@ -316,6 +316,7 @@ func render(tx0: int, ty0: int, ntx: int, nty: int) -> Array[Image]:
 	var x0 := float(tx0 * TILE)
 	var y0 := float(ty0 * TILE)
 	var t0 := Time.get_ticks_usec()
+	world.clear_unreadable()
 	var chunks := needed_chunks(x0, y0, x0 + w, y0 + h)
 	if verbose:
 		print("render %d,%d %dx%d tiles: %d chunks needed" % [tx0, ty0, ntx, nty, chunks.size()])
@@ -353,6 +354,12 @@ func render(tx0: int, ty0: int, ntx: int, nty: int) -> Array[Image]:
 		var g := gmesher.mesh(world, chunks, offs, PackedFloat64Array([m[6], m[7], m[8]]), reg.water_tex, reg.lava_tex)
 		if g.get("too_large", false):
 			return []
+		if world.unreadable_count() > 0:
+			for r in [g["vf"], g["vi"], g["qchunk"]]:
+				if (r as RID).is_valid():
+					rd.free_rid(r)
+			push_warning("iso_renderer: %d chunk(s) could not be read; keeping existing tiles" % world.unreadable_count())
+			return []
 		nquads = g["nquads"]
 		b_vf = g["vf"]
 		b_vi = g["vi"]
@@ -368,6 +375,9 @@ func render(tx0: int, ty0: int, ntx: int, nty: int) -> Array[Image]:
 		for ci in chunks.size():
 			var c := chunks[ci]
 			var mesh = _mesh(c.x, c.y)
+			if world.unreadable_count() > 0:
+				push_warning("iso_renderer: %d chunk(s) could not be read; keeping existing tiles" % world.unreadable_count())
+				return []
 			if mesh == null or mesh["n"] == 0:
 				continue
 			var bx := c.x * 16.0

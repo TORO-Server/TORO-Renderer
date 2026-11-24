@@ -8,6 +8,7 @@ extends IsoRenderer
 ## default; a caller compositing over its own backdrop (or matching another renderer's
 ## void colour) sets it per request.
 var background := Color(0, 0, 0, 0)
+var last_unreadable := 0
 var _shader_p := RID()
 var _pipe_p_opaque := RID()
 var _pipe_p_trans := RID()
@@ -97,6 +98,7 @@ func shot_chunks(vp: PackedFloat64Array, target: Vector3, distance: float) -> Ar
 
 ## Draws one shot. cam is a ShotCamera result ({"vp", "view", ...}); chunks from shot_chunks().
 func render_shot(cam: Dictionary, width: int, height: int, chunks: Array[Vector2i]) -> Image:
+	world.clear_unreadable()
 	var offs := PackedFloat32Array()
 	for c in chunks:
 		offs.append(float(c.x * 16))
@@ -108,6 +110,7 @@ func render_shot(cam: Dictionary, width: int, height: int, chunks: Array[Vector2
 	# the tile sorter's ascending order end with the nearest quad)
 	var row2 := PackedFloat64Array([-view[2], -view[6], -view[10]])
 	var g := gmesher.mesh(world, chunks, offs, row2, reg.water_tex, reg.lava_tex)
+	last_unreadable = world.unreadable_count()
 	var order := _sort_translucent(g["trans"], chunks, row2)
 	var b_vf: RID = g["vf"]
 	var b_vi: RID = g["vi"]

@@ -254,7 +254,12 @@ func _test_region() -> void:
 	_eq("offset inside the header", WorldReader.raw_chunk(_region_with(1, nbt.size() + 1, 3, nbt), 0, 0), PackedByteArray())
 	_eq("offset past the file", WorldReader.raw_chunk(_region_with(9999, nbt.size() + 1, 3, nbt), 0, 0), PackedByteArray())
 	_eq("length past the file", WorldReader.raw_chunk(_region_with(2, 0x7FFFFFF0, 3, nbt), 0, 0), PackedByteArray())
-	_eq("only a compression byte (external file)", WorldReader.raw_chunk(_region_with(2, 1, 0x82, PackedByteArray()), 0, 0), PackedByteArray())
+	_eq("only a compression byte (external file without dir)", WorldReader.raw_chunk(_region_with(2, 1, 0x82, PackedByteArray()), 0, 0), PackedByteArray())
+	var ext_dir := TMP.path_join("ext_mcc")
+	DirAccess.make_dir_recursive_absolute(ext_dir)
+	_write(ext_dir.path_join("c.32.-32.mcc"), deflated)
+	_eq("external .mcc chunk", WorldReader.raw_chunk(_region_with(2, 1, 0x82, PackedByteArray()), 0, 0, ProjectSettings.globalize_path(ext_dir), 32, -32), nbt)
+	_eq("missing external .mcc chunk", WorldReader.raw_chunk(_region_with(2, 1, 0x82, PackedByteArray()), 0, 0, ProjectSettings.globalize_path(ext_dir), 33, -32), PackedByteArray())
 	_eq("unknown compression", WorldReader.raw_chunk(_region_with(2, nbt.size() + 1, 77, nbt), 0, 0), PackedByteArray())
 
 	var big := PackedByteArray()
@@ -459,6 +464,7 @@ func _test_world_reader_cache() -> void:
 	var reader := WorldReader.new(ProjectSettings.globalize_path(dir), BlockTable.new())
 	reader.registry = _registry()
 	_eq("unreadable chunk reads as absent", reader.chunk(0, 0), null)
+	_eq("unreadable chunk is recorded", reader.unreadable_count(), 1)
 	# Regression: a failed read must not be pinned in the cache. On a live world a read can race the
 	# game saving the region file; caching the failure blanked the chunk's tiles for the rest of a run
 	# and the holes survived every later pass (2026-11-10).
@@ -466,6 +472,7 @@ func _test_world_reader_cache() -> void:
 	_ok("valid chunk decodes", reader.chunk(1, 0) != null)
 	_ok("a decoded chunk is cached", reader._chunks.has(Vector2i(1, 0)))
 	_eq("absent chunk reads as absent", reader.chunk(5, 5), null)
+	_eq("absent chunk does not increment unreadable", reader.unreadable_count(), 1)
 	_ok("an absent chunk is not cached either", not reader._chunks.has(Vector2i(5, 5)))
 
 

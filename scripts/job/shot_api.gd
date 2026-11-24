@@ -274,4 +274,7 @@ func _render(params: Dictionary) -> Dictionary:
 		"target": [(cam["target"] as Vector3).x, (cam["target"] as Vector3).y, (cam["target"] as Vector3).z],
 		"render_ms": ms,
 	}
+	if sr.last_unreadable > 0:
+		resp["incomplete"] = true
+		resp["unreadable_chunks"] = sr.last_unreadable
 	return {"status": 200, "body": JSON.stringify(resp).to_utf8_buffer()}
