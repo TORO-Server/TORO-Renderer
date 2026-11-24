@@ -760,6 +760,8 @@ func _test_dirty_feed() -> void:
 	var drained := feed.drain()
 	_eq("drained world", drained.keys(), ["main"])
 	_eq("queue empty after drain", feed.queued(), 0)
+	_ok("dirty feed inbound buffer > 64 KiB", DirtyFeed.INBOUND_BUFFER_BYTES >= 262_144)
+	_ok("dirty feed heartbeat enabled", DirtyFeed.HEARTBEAT_SEC > 0.0)
 
 
 # --- flood control of the resident updater -----------------------------------------------------------------------

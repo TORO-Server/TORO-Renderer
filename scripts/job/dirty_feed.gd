@@ -13,7 +13,12 @@ extends RefCounted
 const MAX_CLIENTS := 8
 const MAX_WORLDS := 64
 const MAX_CHUNKS_PER_MESSAGE := 1_000_000
+const INBOUND_BUFFER_BYTES := 262_144
+const OUTBOUND_BUFFER_BYTES := 65_535
+const MAX_QUEUED_PACKETS := 64
+const HEARTBEAT_SEC := 15.0
 const AUTH_MSEC := 10_000
+const AUTH_IDLE_MSEC := 1_800_000
 ## A peer that stays in STATE_CLOSING longer than this is dropped: it never finished its close
 ## handshake, and left alone it would hold one of the MAX_CLIENTS slots forever.
 const CLOSING_MSEC := 5_000
@@ -56,12 +61,16 @@ func stop() -> void:
 
 ## Accepts connections and reads messages. Runs every frame of the main loop while started.
 func poll() -> void:
+	var now := Time.get_ticks_msec()
 	while _server.is_connection_available() and _clients.size() < MAX_CLIENTS:
 		var peer := WebSocketPeer.new()
+		peer.inbound_buffer_size = INBOUND_BUFFER_BYTES
+		peer.outbound_buffer_size = OUTBOUND_BUFFER_BYTES
+		peer.max_queued_packets = MAX_QUEUED_PACKETS
+		peer.heartbeat_interval = HEARTBEAT_SEC
 		if peer.accept_stream(_server.take_connection()) != OK:
 			continue
-		_clients.append({"peer": peer, "authed": false, "deadline": Time.get_ticks_msec() + AUTH_MSEC, "closing_since": 0})
-	var now := Time.get_ticks_msec()
+		_clients.append({"peer": peer, "authed": false, "deadline": now + AUTH_MSEC, "last_rx": now, "closing_since": 0})
 	var alive: Array = []
 	for c in _clients:
 		var peer: WebSocketPeer = c["peer"]
@@ -70,7 +79,11 @@ func poll() -> void:
 			WebSocketPeer.STATE_OPEN:
 				c["closing_since"] = 0
 				while peer.get_available_packet_count() > 0:
+					c["last_rx"] = now
 					_message(c, peer.get_packet().get_string_from_utf8())
+				if c["authed"] and now - int(c.get("last_rx", now)) > AUTH_IDLE_MSEC:
+					peer.close(1000, "idle")
+					c["closing_since"] = now
 				alive.append(c)
 			WebSocketPeer.STATE_CONNECTING:
 				if not c["authed"] and now > int(c["deadline"]):
