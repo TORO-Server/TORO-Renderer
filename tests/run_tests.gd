@@ -34,6 +34,7 @@ func _initialize() -> void:
 	_test_watch_queue()
 	_test_dirty_feed()
 	_test_watch_flood()
+	_test_shot_ordering()
 	print("%d checks, %d failed" % [_checks, _fails])
 	quit(1 if _fails > 0 else 0)
 
@@ -852,3 +853,9 @@ func _test_watch_flood() -> void:
 	var ms2: WatchJob.MapState = again.maps[0]
 	_eq("cooldown survives a restart", float(ms2.cooldown_until.get(p, 0.0)), now + 240.0)
 	_eq("heat survives a restart", int(ms2.heat.get(q, 0)), 4)
+
+
+func _test_shot_ordering() -> void:
+	var chunks: Array[Vector2i] = [Vector2i(0, 0), Vector2i(10, 0), Vector2i(3, 0)]
+	var ordered := ShotRenderer.sort_far_to_near(chunks, Vector3(0.0, 70.0, 0.0))
+	_eq("shot chunks sorted far to near", ordered, [Vector2i(10, 0), Vector2i(3, 0), Vector2i(0, 0)])

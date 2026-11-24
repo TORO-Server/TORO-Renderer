@@ -208,7 +208,7 @@ func _reply(c: StreamPeerTCP, st: Dictionary, status: int, obj: Dictionary) -> v
 
 
 func _reply_raw(c: StreamPeerTCP, st: Dictionary, status: int, body: PackedByteArray) -> void:
-	var reason: String = {200: "OK", 204: "No Content", 400: "Bad Request", 404: "Not Found", 413: "Content Too Large", 431: "Request Header Fields Too Large", 500: "Internal Server Error"}.get(status, "OK")
+	var reason: String = {200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 413: "Content Too Large", 422: "Unprocessable Content", 431: "Request Header Fields Too Large", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "OK")
 	var head := "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % [status, reason, body.size()]
 	st["out"] = head.to_utf8_buffer() + body
 	st["state"] = "write"
@@ -263,6 +263,8 @@ func _render(params: Dictionary) -> Dictionary:
 	var img := sr.render_shot(cam, width, height, chunks)
 	var ms := (Time.get_ticks_usec() - t0) / 1000.0
 	sr.next_generation()
+	if img == null:
+		return {"status": 422, "body": JSON.stringify({"error": "too_large", "message": "scene exceeds quad limit"}).to_utf8_buffer()}
 	var png := img.save_png_to_buffer()
 	var resp := {
 		"image": Marshalls.raw_to_base64(png),

@@ -71,6 +71,9 @@ static func run(args: Args) -> int:
 			sr.background = Color(int(bg[0]) / 255.0, int(bg[1]) / 255.0, int(bg[2]) / 255.0, (int(bg[3]) / 255.0) if bg.size() >= 4 else 1.0)
 	var img := sr.render_shot(cam, width, height, chunks)
 	var ms := (Time.get_ticks_usec() - t0) / 1000.0
+	if img == null:
+		push_error("shot: scene exceeds quad limit")
+		return 1
 	DirAccess.make_dir_recursive_absolute(out.get_base_dir())
 	if img.save_png(out) != OK:
 		push_error("cannot write %s" % out)

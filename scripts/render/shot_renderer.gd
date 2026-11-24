@@ -7,8 +7,12 @@ extends IsoRenderer
 ## Colour the picture starts from (what shows where no block was drawn). Transparent by
 ## default; a caller compositing over its own backdrop (or matching another renderer's
 ## void colour) sets it per request.
+const MAX_SHOT_BATCH_CHUNKS := 512
+const MAX_SHOT_BATCHES := 64
+
 var background := Color(0, 0, 0, 0)
 var last_unreadable := 0
+var last_too_large := false
 var _shader_p := RID()
 var _pipe_p_opaque := RID()
 var _pipe_p_trans := RID()
@@ -96,32 +100,83 @@ func shot_chunks(vp: PackedFloat64Array, target: Vector3, distance: float) -> Ar
 	return out
 
 
+static func sort_far_to_near(chunks: Array[Vector2i], eye: Vector3) -> Array[Vector2i]:
+	var sorted: Array[Vector2i] = chunks.duplicate()
+	sorted.sort_custom(func(a: Vector2i, b: Vector2i) -> bool:
+		var dax := a.x * 16.0 + 8.0 - eye.x
+		var daz := a.y * 16.0 + 8.0 - eye.z
+		var dbx := b.x * 16.0 + 8.0 - eye.x
+		var dbz := b.y * 16.0 + 8.0 - eye.z
+		return dax * dax + daz * daz > dbx * dbx + dbz * dbz
+	)
+	return sorted
+
+
 ## Draws one shot. cam is a ShotCamera result ({"vp", "view", ...}); chunks from shot_chunks().
+## Returns null (and sets last_too_large) when the scene exceeds the quad limit even after splitting.
 func render_shot(cam: Dictionary, width: int, height: int, chunks: Array[Vector2i]) -> Image:
 	world.clear_unreadable()
-	var offs := PackedFloat32Array()
-	for c in chunks:
-		offs.append(float(c.x * 16))
-		offs.append(0.0)
-		offs.append(float(c.y * 16))
-		offs.append(0.0)
+	last_unreadable = 0
+	last_too_large = false
 	var view: PackedFloat64Array = cam["view"]
 	# translucent order: back to front along the view direction (the negated view z row makes
 	# the tile sorter's ascending order end with the nearest quad)
 	var row2 := PackedFloat64Array([-view[2], -view[6], -view[10]])
-	var g := gmesher.mesh(world, chunks, offs, row2, reg.water_tex, reg.lava_tex)
-	last_unreadable = world.unreadable_count()
-	var order := _sort_translucent(g["trans"], chunks, row2)
-	var b_vf: RID = g["vf"]
-	var b_vi: RID = g["vi"]
-	var b_qc: RID = g["qchunk"]
-	var nquads: int = g["nquads"]
-	if nquads == 0:
-		b_vf = _storage(PackedByteArray())
-		b_vi = _storage(PackedByteArray())
-		b_qc = _storage(PackedByteArray())
 	var vp_vk := ShotCamera.multiply(_VK, cam["vp"])
-	var bytes := _draw_persp(width, height, b_vf, b_vi, b_qc, offs, order, nquads, vp_vk)
+	var fbd := _get_fb(width, height)
+	_ensure_pipes()
+
+	var queue: Array = []
+	if not chunks.is_empty():
+		var ordered := sort_far_to_near(chunks, cam["eye"] as Vector3)
+		for i in range(0, ordered.size(), MAX_SHOT_BATCH_CHUNKS):
+			queue.append(ordered.slice(i, mini(i + MAX_SHOT_BATCH_CHUNKS, ordered.size())))
+
+	var drew_any := false
+	var batches := 0
+	while not queue.is_empty():
+		var batch: Array[Vector2i] = queue.pop_front()
+		var offs := PackedFloat32Array()
+		for c in batch:
+			offs.append(float(c.x * 16))
+			offs.append(0.0)
+			offs.append(float(c.y * 16))
+			offs.append(0.0)
+		var g := gmesher.mesh(world, batch, offs, row2, reg.water_tex, reg.lava_tex)
+		if g.get("too_large", false):
+			if batch.size() > 1 and batches + queue.size() + 2 <= MAX_SHOT_BATCHES:
+				var mid := batch.size() / 2
+				queue.push_front(batch.slice(mid))
+				queue.push_front(batch.slice(0, mid))
+				continue
+			last_too_large = true
+			last_unreadable = world.unreadable_count()
+			return null
+		batches += 1
+		if batches > MAX_SHOT_BATCHES:
+			for r in [g["vf"], g["vi"], g["qchunk"]]:
+				if (r as RID).is_valid():
+					rd.free_rid(r)
+			last_too_large = true
+			last_unreadable = world.unreadable_count()
+			return null
+		var order := _sort_translucent(g["trans"], batch, row2)
+		var b_vf: RID = g["vf"]
+		var b_vi: RID = g["vi"]
+		var b_qc: RID = g["qchunk"]
+		var nquads: int = g["nquads"]
+		if nquads == 0:
+			b_vf = _storage(PackedByteArray())
+			b_vi = _storage(PackedByteArray())
+			b_qc = _storage(PackedByteArray())
+		_draw_persp_pass(fbd, width, height, b_vf, b_vi, b_qc, offs, order, nquads, vp_vk, not drew_any)
+		drew_any = true
+
+	if not drew_any:
+		var dl := rd.draw_list_begin(fbd["fb"], RenderingDevice.DRAW_CLEAR_COLOR_ALL | RenderingDevice.DRAW_CLEAR_DEPTH, PackedColorArray([background]), 0.0)
+		rd.draw_list_end()
+	var bytes := _finish_persp(fbd, width, height)
+	last_unreadable = world.unreadable_count()
 	return Image.create_from_data(width, height, false, Image.FORMAT_RGBA8, bytes)
 
 
@@ -157,10 +212,8 @@ func _make_persp_pipeline(trans: bool) -> RID:
 	return rd.render_pipeline_create(_shader_p, _fb_format, RenderingDevice.INVALID_FORMAT_ID, RenderingDevice.RENDER_PRIMITIVE_TRIANGLES, rs, ms, ds, cb, 0, 0, [sc])
 
 
-## The perspective twin of _draw (same buffers, atlas, finish pass and readback).
-func _draw_persp(w: int, h: int, b_vf: RID, b_vi: RID, b_qc: RID, offs: PackedFloat32Array, order: PackedInt32Array, nquads: int, vp_vk: PackedFloat64Array) -> PackedByteArray:
-	var fbd := _get_fb(w, h)
-	_ensure_pipes()
+## One perspective raster pass into fbd (frees b_vf/b_vi/b_qc).
+func _draw_persp_pass(fbd: Dictionary, w: int, h: int, b_vf: RID, b_vi: RID, b_qc: RID, offs: PackedFloat32Array, order: PackedInt32Array, nquads: int, vp_vk: PackedFloat64Array, clear: bool) -> void:
 	var u := PackedFloat32Array()
 	for i in 16:
 		u.append(float(vp_vk[i]))
@@ -181,12 +234,9 @@ func _draw_persp(w: int, h: int, b_vf: RID, b_vi: RID, b_qc: RID, offs: PackedFl
 		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 5, [b_order]),
 		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 6, [b_qc]),
 	], _shader_p, 0)
-	var out_buf := rd.storage_buffer_create(w * h * 4)
-	var fin_set := rd.uniform_set_create([
-		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, [_sampler, fbd["color"]]),
-		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 1, [out_buf]),
-	], _finish_shader, 0)
-	var dl := rd.draw_list_begin(fbd["fb"], RenderingDevice.DRAW_CLEAR_COLOR_ALL | RenderingDevice.DRAW_CLEAR_DEPTH, PackedColorArray([background]), 0.0)
+	var flags := (RenderingDevice.DRAW_CLEAR_COLOR_ALL | RenderingDevice.DRAW_CLEAR_DEPTH) if clear else 0
+	var clear_cols := PackedColorArray([background]) if clear else PackedColorArray()
+	var dl := rd.draw_list_begin(fbd["fb"], flags, clear_cols, 0.0)
 	if nquads > 0:
 		rd.draw_list_bind_uniform_set(dl, uset, 0)
 		rd.draw_list_bind_render_pipeline(dl, _pipe_p_opaque)
@@ -195,6 +245,18 @@ func _draw_persp(w: int, h: int, b_vf: RID, b_vi: RID, b_qc: RID, offs: PackedFl
 			rd.draw_list_bind_render_pipeline(dl, _pipe_p_trans)
 			rd.draw_list_draw(dl, false, 1, order.size() * 6)
 	rd.draw_list_end()
+	rd.submit()
+	rd.sync()
+	for r in [uset, b_order, b_off, b_qc, b_vi, b_vf, ubuf]:
+		rd.free_rid(r)
+
+
+func _finish_persp(fbd: Dictionary, w: int, h: int) -> PackedByteArray:
+	var out_buf := rd.storage_buffer_create(w * h * 4)
+	var fin_set := rd.uniform_set_create([
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, [_sampler, fbd["color"]]),
+		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 1, [out_buf]),
+	], _finish_shader, 0)
 	var pc := PackedInt32Array([w, h, 0, 0]).to_byte_array()
 	var cl := rd.compute_list_begin()
 	rd.compute_list_bind_compute_pipeline(cl, _finish_pipe)
@@ -205,7 +267,7 @@ func _draw_persp(w: int, h: int, b_vf: RID, b_vi: RID, b_qc: RID, offs: PackedFl
 	rd.submit()
 	rd.sync()
 	var bytes := rd.buffer_get_data(out_buf)
-	for r in [fin_set, uset, out_buf, b_order, b_off, b_qc, b_vi, b_vf, ubuf]:
+	for r in [fin_set, out_buf]:
 		rd.free_rid(r)
 	return bytes
 
