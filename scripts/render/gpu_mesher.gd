@@ -7,6 +7,8 @@ extends RefCounted
 const MAX_QUADS := 3_000_000
 ## 64 bytes GPU readback + CPU sort overhead per translucent quad
 const MAX_TRANSLUCENT_QUADS := 1_500_000
+## bounds targets per dispatch well below the 65535 workgroup x-dimension limit and prevents 32-bit counter wrap
+const MAX_TARGETS_PER_MESH := 1024
 
 var rd: RenderingDevice
 var reg: StateRegistry
@@ -79,6 +81,10 @@ func mesh(world: WorldReader, targets: Array[Vector2i], offs: PackedFloat32Array
 	var out := {"nquads": 0, "vf": RID(), "vi": RID(), "qchunk": RID(), "trans": PackedByteArray()}
 	if targets.is_empty():
 		return out
+	if targets.size() > MAX_TARGETS_PER_MESH:
+		push_warning("GPU mesher: %d targets exceeds per-dispatch limit %d" % [targets.size(), MAX_TARGETS_PER_MESH])
+		out["too_large"] = true
+		return out
 	var t0 := Time.get_ticks_usec()
 	var set_chunks: Array[Vector2i] = []
 	var seen := {}
@@ -106,7 +112,7 @@ func mesh(world: WorldReader, targets: Array[Vector2i], offs: PackedFloat32Array
 	var pc := PackedInt32Array([targets.size(), gorg.x, gorg.y, gsize.x, gsize.y, 1 if topdown else 0, 0, _n_biomes]).to_byte_array()
 	var pcf := PackedFloat32Array([row2[0], row2[1], row2[2], 0.0]).to_byte_array()
 	pc.append_array(pcf)
-	pc.append_array(PackedInt32Array([water_tex, lava_tex, 0, 0]).to_byte_array())
+	pc.append_array(PackedInt32Array([water_tex, lava_tex, MAX_QUADS, MAX_TRANSLUCENT_QUADS]).to_byte_array())
 	var t1 := Time.get_ticks_usec()
 	timing["pack_ms"] += (t1 - t0) / 1000.0
 
@@ -116,19 +122,20 @@ func mesh(world: WorldReader, targets: Array[Vector2i], offs: PackedFloat32Array
 	_dispatch(uset, pc, targets.size())
 	rd.submit()
 	rd.sync()
-	var cnt0 := rd.buffer_get_data(b_counters, 0, 8)
+	var cnt0 := rd.buffer_get_data(b_counters, 0, 12)
 	var nq := cnt0.decode_u32(0)
 	var nt := cnt0.decode_u32(4)
+	var overflow0 := cnt0.decode_u32(8)
 	rd.free_rid(uset)
-	if nq == 0:
-		for r in temp + [b_targets, b_offs, b_counters, dummy]:
-			rd.free_rid(r)
-		return out
-	if nq > MAX_QUADS or nt > MAX_TRANSLUCENT_QUADS:
-		push_warning("GPU mesher: %d quads / %d translucent exceeds limit (%d / %d), not drawing these chunks" % [nq, nt, MAX_QUADS, MAX_TRANSLUCENT_QUADS])
+	if overflow0 != 0 or nq > MAX_QUADS or nt > MAX_TRANSLUCENT_QUADS:
+		push_warning("GPU mesher: %d quads / %d translucent (overflow=%d) exceeds limit (%d / %d)" % [nq, nt, overflow0, MAX_QUADS, MAX_TRANSLUCENT_QUADS])
 		for r in temp + [b_targets, b_offs, b_counters, dummy]:
 			rd.free_rid(r)
 		out["too_large"] = true
+		return out
+	if nq == 0:
+		for r in temp + [b_targets, b_offs, b_counters, dummy]:
+			rd.free_rid(r)
 		return out
 
 	# pass 1: emit
@@ -138,15 +145,18 @@ func mesh(world: WorldReader, targets: Array[Vector2i], offs: PackedFloat32Array
 	var qchunk := rd.storage_buffer_create(nq * 4)
 	var trans := rd.storage_buffer_create(maxi(nt, 1) * 64)
 	pc.encode_s32(24, 1)  # emit = 1 (7th int)
+	pc.encode_u32(56, nq)
+	pc.encode_u32(60, nt)
 	var uset2 := _make_set(temp, b_targets, b_offs, b_counters, vf, vi, qchunk, trans)
 	_dispatch(uset2, pc, targets.size())
 	rd.submit()
 	rd.sync()
-	var counters := rd.buffer_get_data(b_counters, 0, 8)
+	var counters := rd.buffer_get_data(b_counters, 0, 12)
 	var emitted := counters.decode_u32(0)
 	var ntrans := counters.decode_u32(4)
-	if emitted != nq:
-		push_warning("GPU mesher: count pass %d != emit pass %d quads" % [nq, emitted])
+	var overflow1 := counters.decode_u32(8)
+	if overflow1 != 0 or emitted != nq:
+		push_warning("GPU mesher: count pass %d != emit pass %d quads (overflow=%d)" % [nq, emitted, overflow1])
 	if ntrans != nt:
 		push_warning("GPU mesher: count pass %d translucent quads, emit pass %d" % [nt, ntrans])
 		ntrans = mini(ntrans, nt)

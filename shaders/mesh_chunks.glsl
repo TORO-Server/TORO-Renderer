@@ -40,8 +40,8 @@ layout(push_constant, std430) uniform Params {
 	vec4 row2;     // third row of the world->map matrix
 	int water_tex;
 	int lava_tex;
-	int p0;
-	int p1;
+	uint max_quads;
+	uint max_trans;
 } p;
 
 const uint F_AIR = 1u;
@@ -276,6 +276,10 @@ void push_vertex(uint q, uint v, vec3 pos, vec2 uv, vec3 local, uint flags, uint
 void note_quad(uint q, uint tex, vec3 p0, vec3 p1, vec3 p2, vec3 p3, int y, uint w) {
 	if ((tclass[tex] & 2u) != 0u) {
 		uint t = atomicAdd(counters[1], 1u);
+		if (t >= p.max_trans) {
+			atomicOr(counters[2], 1u);
+			return;
+		}
 		uint o = t * 16u;
 		uint within = ((uint(y - g_min_y) << 8u) | (g_lz << 4u) | g_lx) * 64u + min(w, 63u);
 		trans[o] = q;
@@ -385,11 +389,19 @@ void main() {
 					break;
 				}
 				if (p.emit == 0) {
-					atomicAdd(counters[0], nq);
-					atomicAdd(counters[1], nt);
+					uint prev_q = atomicAdd(counters[0], nq);
+					uint prev_t = atomicAdd(counters[1], nt);
+					if (prev_q > p.max_quads || nq > p.max_quads - prev_q ||
+						prev_t > p.max_trans || nt > p.max_trans - prev_t) {
+						atomicOr(counters[2], 1u);
+					}
 					break;
 				}
 				base = atomicAdd(counters[0], nq);
+				if (base > p.max_quads || nq > p.max_quads - base) {
+					atomicOr(counters[2], 1u);
+					break;
+				}
 			}
 			uint w = 0u;
 			if (fk == 0u) {
