@@ -106,7 +106,7 @@ static func _reject(cx_: int, cz_: int, why: String) -> ChunkData:
 
 ## Same as decode(), but palette entries become StateRegistry state ids (full block states for the mesh renderer).
 static func decode(raw: PackedByteArray, cx_: int, cz_: int, tbl: BlockTable, reg: StateRegistry = null) -> ChunkData:
-	var root := Nbt.parse(raw)
+	var root := Nbt.parse_chunk(raw)
 	if root.is_empty():
 		return null
 	var status = root.get("Status", "minecraft:full")

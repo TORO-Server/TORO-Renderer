@@ -212,6 +212,15 @@ func _test_nbt() -> void:
 	many.append_array(body)
 	_eq("too many values", Nbt.parse(_nbt_raw(Nbt.T_LIST, many)), {})
 
+	# Modified UTF-8: supplementary codepoint U+1F600 (😀) encoded as UTF-16 surrogate pair in 6 bytes
+	var mutf8_emoji := PackedByteArray([0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80])
+	_eq("mutf8 surrogate pair decodes without error", Nbt.decode_mutf8(mutf8_emoji), "😀")
+	_eq("mutf8 null byte 0xC0 0x80 skipped cleanly", Nbt.decode_mutf8(PackedByteArray([0x61, 0xC0, 0x80, 0x62])), "ab")
+	var chunk_with_sign := _nbt({"Status": "minecraft:full", "sections": [_section(0, ["minecraft:stone"])], "block_entities": [{"Text1": "hello"}]})
+	var parsed_chunk := Nbt.parse_chunk(chunk_with_sign)
+	_eq("parse_chunk keeps Status", parsed_chunk.get("Status"), "minecraft:full")
+	_ok("parse_chunk skips block_entities", not parsed_chunk.has("block_entities"))
+
 
 func _deep(levels: int) -> PackedByteArray:
 	var sp := _be()

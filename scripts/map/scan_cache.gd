@@ -88,7 +88,7 @@ func _scan_region(i: int) -> void:
 					if hdr[lx * 4 + lz * 128 + 3] != 0:
 						skipped += 1
 					continue
-				var root := Nbt.parse(raw)
+				var root := Nbt.parse_chunk(raw)
 				if root.is_empty():
 					skipped += 1
 					continue
