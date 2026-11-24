@@ -6,6 +6,7 @@ extends RefCounted
 
 const TILE := 128
 const ATLAS_COLS := 64
+const MAX_SORT_TRANSLUCENT := 500_000
 
 var rd: RenderingDevice
 var persp: Persp
@@ -93,7 +94,7 @@ func setup(persp_: Persp, reg_: StateRegistry, tbl: BlockTable, w: WorldReader) 
 	gmesher.topdown = persp.inclination >= 89.9
 	if gpu_mesh and not gmesher.setup(rd, reg, table, _classes):
 		return false
-	world.chunk_cache_limit = 1500
+	world.chunk_cache_limit = 512
 	return true
 
 
@@ -498,42 +499,21 @@ func _sort_translucent(tb: PackedByteArray, chunks: Array[Vector2i], row := Pack
 	var order := PackedInt32Array()
 	if n == 0:
 		return order
-	var ints := tb.to_int32_array()
-	var fl := tb.to_float32_array()
+	if n > MAX_SORT_TRANSLUCENT:
+		order.resize(n)
+		for i in n:
+			order[i] = tb.decode_s32(i * 64)
+		return order
 	var m := persp.w2m
 	var zr := PackedFloat64Array([m[6], m[7], m[8]])
 	if row.size() == 3:
 		zr = row
-	var s1 := PackedFloat32Array()
-	var s2 := PackedFloat32Array()
-	var s3 := PackedFloat32Array()
-	var zv := PackedFloat32Array()  # raw float32 vertex depths, 4 per quad
-	zv.resize(n * 4)
-	for i in n:
-		var o := i * 16
-		var c := chunks[ints[o + 1]]
-		var bx := c.x * 16.0
-		var bz := c.y * 16.0
-		for v in 4:
-			var p := o + 3 + v * 3
-			zv[i * 4 + v] = zr[0] * (bx + fl[p]) + zr[1] * fl[p + 1] + zr[2] * (bz + fl[p + 2])
-	s1.resize(n)
-	s2.resize(n)
-	s3.resize(n)
-	for i in n:
-		s1[i] = zv[i * 4] + zv[i * 4 + 1]
-	for i in n:
-		s2[i] = s1[i] + zv[i * 4 + 2]
-	for i in n:
-		s3[i] = s2[i] + zv[i * 4 + 3]
-	for i in n:
-		s3[i] = s3[i] / 4.0
-	var bits := s3.to_byte_array().to_int32_array()
 	# rank of every quad in emission order
 	var tbk := PackedInt64Array()
 	tbk.resize(n)
 	for i in n:
-		tbk[i] = (((ints[i * 16 + 1] << 24) | ints[i * 16 + 2]) << 22) | i
+		var bo := i * 64
+		tbk[i] = (((tb.decode_s32(bo + 4) << 24) | tb.decode_s32(bo + 8)) << 22) | i
 	tbk.sort()
 	var rank := PackedInt32Array()
 	rank.resize(n)
@@ -541,14 +521,26 @@ func _sort_translucent(tb: PackedByteArray, chunks: Array[Vector2i], row := Pack
 		rank[tbk[r] & 0x3FFFFF] = r
 	var ks := PackedInt64Array()
 	ks.resize(n)
+	var fbuf := PackedByteArray()
+	fbuf.resize(4)
 	for i in n:
-		var b: int = bits[i] & 0xFFFFFFFF
+		var bo := i * 64
+		var c := chunks[tb.decode_s32(bo + 4)]
+		var bx := c.x * 16.0
+		var bz := c.y * 16.0
+		var zs := 0.0
+		for v in 4:
+			var p := bo + 12 + v * 12
+			var vd := StateRegistry._r(zr[0] * (bx + tb.decode_float(p)) + zr[1] * tb.decode_float(p + 4) + zr[2] * (bz + tb.decode_float(p + 8)))
+			zs = StateRegistry._r(zs + vd)
+		fbuf.encode_float(0, zs / 4.0)
+		var b: int = fbuf.decode_u32(0)
 		b = (~b & 0xFFFFFFFF) if (b & 0x80000000) != 0 else (b | 0x80000000)
 		ks[i] = (b << 31) | rank[i]
 	var by_rank := PackedInt32Array()
 	by_rank.resize(n)
 	for i in n:
-		by_rank[rank[i]] = ints[i * 16]
+		by_rank[rank[i]] = tb.decode_s32(i * 64)
 	ks.sort()
 	order.resize(n)
 	for i in n:

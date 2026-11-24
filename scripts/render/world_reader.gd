@@ -27,18 +27,73 @@ func _init(dir: String, tbl: BlockTable) -> void:
 	table = tbl
 
 
-func _region(rx: int, rz: int) -> PackedByteArray:
+func _region_header(rx: int, rz: int) -> Dictionary:
 	var key := Vector2i(rx, rz)
 	if _regions.has(key):
 		return _regions[key]
-	if _regions.size() >= 4:
+	if _regions.size() >= 16:
 		_regions.clear()
 	var path := region_dir.path_join("r.%d.%d.mca" % [rx, rz])
-	var data := PackedByteArray()
-	if FileAccess.file_exists(path):
-		data = read_region(path)
-	_regions[key] = data
-	return data
+	var hdr := read_region_header(path)
+	var entry := {"path": path, "header": hdr}
+	_regions[key] = entry
+	return entry
+
+
+## Only the 8 KiB Anvil header (empty when missing or invalid). Avoids loading up to 1 GiB per region file.
+static func read_region_header(path: String) -> PackedByteArray:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return PackedByteArray()
+	var n := f.get_length()
+	if n < 8192 or n > MAX_REGION_BYTES:
+		if n > MAX_REGION_BYTES:
+			push_warning("%s: %d bytes is too large for a region file" % [path, n])
+		return PackedByteArray()
+	return f.get_buffer(8192)
+
+
+## Reads one chunk on demand from an already-opened .mca FileAccess using its 8 KiB header.
+static func raw_chunk_from_file(f: FileAccess, header: PackedByteArray, lx: int, lz: int, region_dir_ := "", cx := 0, cz := 0) -> PackedByteArray:
+	var raw := PackedByteArray()
+	if f == null or header.size() < 8192:
+		return raw
+	var idx := lx + lz * 32
+	var off := ((header[idx * 4] << 16) | (header[idx * 4 + 1] << 8) | header[idx * 4 + 2]) * 4096
+	var sectors := header[idx * 4 + 3]
+	var file_len := f.get_length()
+	if off < 8192 or sectors == 0 or off + 5 > file_len:
+		return raw
+	f.seek(off)
+	var len_bytes := f.get_buffer(5)
+	if len_bytes.size() < 5:
+		return raw
+	var ln := (len_bytes[0] << 24) | (len_bytes[1] << 16) | (len_bytes[2] << 8) | len_bytes[3]
+	var comp_raw := len_bytes[4]
+	var external := (comp_raw & 0x80) != 0
+	var comp := comp_raw & 0x7f
+	var body := PackedByteArray()
+	if external:
+		if region_dir_ == "" or ln != 1:
+			return raw
+		body = _read_external_chunk(region_dir_.path_join("c.%d.%d.mcc" % [cx, cz]))
+		if body.is_empty():
+			return raw
+	else:
+		if ln < 2 or ln > MAX_EXTERNAL_CHUNK_BYTES or off + 4 + ln > file_len:
+			return raw
+		body = f.get_buffer(ln - 1)
+		if body.size() != ln - 1:
+			return raw
+	if comp == 2:
+		raw = body.decompress_dynamic(MAX_CHUNK_BYTES, FileAccess.COMPRESSION_DEFLATE)
+	elif comp == 1:
+		raw = body.decompress_dynamic(MAX_CHUNK_BYTES, FileAccess.COMPRESSION_GZIP)
+	elif comp == 3:
+		raw = body if body.size() <= MAX_CHUNK_BYTES else PackedByteArray()
+	else:
+		push_warning("unsupported chunk compression %d at chunk %d,%d" % [comp, lx, lz])
+	return raw
 
 
 ## The whole file, empty when it cannot be read or is larger than a region file can be.
@@ -144,16 +199,21 @@ func chunk(cx: int, cz: int) -> ChunkData:
 	if _chunks.size() >= chunk_cache_limit:
 		_chunks.clear()
 	var c: ChunkData = null
-	var rg := _region(cx >> 5, cz >> 5)
+	var rentry := _region_header(cx >> 5, cz >> 5)
+	var hdr: PackedByteArray = rentry["header"]
 	var lx := cx & 31
 	var lz := cz & 31
-	var raw := raw_chunk(rg, lx, lz, region_dir, cx, cz)
+	var raw := PackedByteArray()
+	if has_chunk_entry(hdr, lx, lz):
+		var f := FileAccess.open(rentry["path"], FileAccess.READ)
+		if f != null:
+			raw = raw_chunk_from_file(f, hdr, lx, lz, region_dir, cx, cz)
 	if not raw.is_empty():
 		var t0 := Time.get_ticks_usec()
 		c = ChunkData.decode(raw, cx, cz, table, registry)
 		stats["chunks"] += 1
 		stats["chunk_ms"] += (Time.get_ticks_usec() - t0) / 1000.0
-	if c == null and has_chunk_entry(rg, lx, lz):
+	if c == null and has_chunk_entry(hdr, lx, lz):
 		_unreadable[key] = true
 	# A chunk that could not be read or decoded is NOT cached. The world is live: a read can race the
 	# game saving the region file, and pinning that failure would blank the chunk's tiles for the rest

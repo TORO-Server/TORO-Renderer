@@ -3,8 +3,10 @@ extends RefCounted
 ## Host side of shaders/mesh_chunks.glsl: packs the chunks around a list of target chunks, runs the two mesher passes
 ## (count, emit) and hands the quad buffers to the raster pass without leaving the GPU.
 
-## 180 bytes of buffers per quad; an 8x8 mega tile of dense terrain has about 1.1 million quads
-const MAX_QUADS := 8_000_000
+## 180 bytes of buffers per quad; kept within container memory limits (3 GiB total)
+const MAX_QUADS := 3_000_000
+## 64 bytes GPU readback + CPU sort overhead per translucent quad
+const MAX_TRANSLUCENT_QUADS := 1_500_000
 
 var rd: RenderingDevice
 var reg: StateRegistry
@@ -122,8 +124,8 @@ func mesh(world: WorldReader, targets: Array[Vector2i], offs: PackedFloat32Array
 		for r in temp + [b_targets, b_offs, b_counters, dummy]:
 			rd.free_rid(r)
 		return out
-	if nq > MAX_QUADS:
-		push_warning("GPU mesher: %d quads is over the limit of %d, not drawing these chunks" % [nq, MAX_QUADS])
+	if nq > MAX_QUADS or nt > MAX_TRANSLUCENT_QUADS:
+		push_warning("GPU mesher: %d quads / %d translucent exceeds limit (%d / %d), not drawing these chunks" % [nq, nt, MAX_QUADS, MAX_TRANSLUCENT_QUADS])
 		for r in temp + [b_targets, b_offs, b_counters, dummy]:
 			rd.free_rid(r)
 		out["too_large"] = true

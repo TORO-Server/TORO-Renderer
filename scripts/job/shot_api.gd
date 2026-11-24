@@ -17,6 +17,7 @@ const MAX_HEAD := 16384
 const MAX_BODY := 65536
 const MAX_DIM := 4096
 const CACHE_TTL := 10.0
+const FAILED_CACHE_TTL := 60.0
 const CACHE_MAX := 32
 const NORMALS_PER_STEP := 2
 const CONN_TIMEOUT := 30.0
@@ -183,9 +184,11 @@ func _on_body(c: StreamPeerTCP, st: Dictionary) -> void:
 		return
 	var key := JSON.stringify(parsed)
 	var hit = _cache.get(key)
-	if hit != null and Time.get_unix_time_from_system() - float(hit["at"]) <= CACHE_TTL:
-		_reply_raw(c, st, 200, hit["body"])
-		return
+	if hit != null:
+		var ttl := CACHE_TTL if int(hit.get("status", 200)) == 200 else FAILED_CACHE_TTL
+		if Time.get_unix_time_from_system() - float(hit["at"]) <= ttl:
+			_reply_raw(c, st, int(hit.get("status", 200)), hit["body"])
+			return
 	_queue.append({"conn": c, "params": parsed, "priority": str(parsed.get("priority", "normal")), "key": key})
 
 
@@ -195,12 +198,13 @@ func _answer(job: Dictionary) -> void:
 		return  # the caller went away while waiting
 	var st: Dictionary = _conns[c]
 	var res := _render(job["params"])
-	if int(res["status"]) == 200:
-		_cache[job["key"]] = {"at": Time.get_unix_time_from_system(), "body": res["body"]}
+	var status := int(res["status"])
+	if status == 200 or status == 422:
+		_cache[job["key"]] = {"at": Time.get_unix_time_from_system(), "status": status, "body": res["body"]}
 		_cache_order.append(job["key"])
 		while _cache_order.size() > CACHE_MAX:
 			_cache.erase(_cache_order.pop_front())
-	_reply_raw(c, st, int(res["status"]), res["body"])
+	_reply_raw(c, st, status, res["body"])
 
 
 func _reply(c: StreamPeerTCP, st: Dictionary, status: int, obj: Dictionary) -> void:
