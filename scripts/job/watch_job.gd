@@ -19,6 +19,11 @@ extends RefCounted
 ## A mega tile is counted as attempted (on disk) before drawing and the count is cleared afterwards, so a count that survives
 ## a restart means the process died on it. Those are retried one at a time and dropped after MAX_ATTEMPTS, so one bad chunk
 ## cannot keep the container in a crash loop. The tile is queued again the next time its chunks change.
+##
+## A draw that returns without drawing (quad limit, chunks that could not be read) is a different case: the process is
+## fine, so the mega tile stays in the queue with a retry cooldown and a failure count, and is drawn again on a later
+## cycle for as long as it keeps failing. It is never treated as done, which is what used to leave tiles stale until
+## their chunks happened to change again.
 
 const MAX_ATTEMPTS := 3
 ## A mega tile offered again at least this many times while queued counts as hot.
@@ -43,6 +48,8 @@ class MapState:
 	var cooldown_until := {}
 	## Vector2i -> how often the mega tile was offered again while it was already queued (flood control)
 	var heat := {}
+	## Vector2i -> consecutive times drawing it returned without drawing (it stays in pending; see _settle_group)
+	var fails := {}
 	var path := ""
 
 var maps: Array[MapState] = []
@@ -90,6 +97,8 @@ func add(def: MapDef, state_dir: String) -> bool:
 				ms.cooldown_until[Vector2i(int(e[0]), int(e[1]))] = float(e[2])
 			for e in st.get("heat", []):
 				ms.heat[Vector2i(int(e[0]), int(e[1]))] = int(e[2])
+			for e in st.get("fails", []):
+				ms.fails[Vector2i(int(e[0]), int(e[1]))] = int(e[2])
 	maps.append(ms)
 	return true
 
@@ -106,11 +115,15 @@ func _save(ms: MapState) -> void:
 	for m: Vector2i in ms.heat:
 		if int(ms.heat[m]) > 0:
 			heat.append([m.x, m.y, ms.heat[m]])
+	var fails := []
+	for m: Vector2i in ms.fails:
+		if int(ms.fails[m]) > 0:
+			fails.append([m.x, m.y, ms.fails[m]])
 	var f := FileAccess.open(ms.path, FileAccess.WRITE)
 	if f == null:
 		push_warning("cannot write %s" % ms.path)
 		return
-	f.store_string(JSON.stringify({"since": ms.since, "pending": pend, "cooldown": cool, "heat": heat}))
+	f.store_string(JSON.stringify({"since": ms.since, "pending": pend, "cooldown": cool, "heat": heat, "fails": fails}))
 
 
 ## Forgets the mega tiles that already took the process down MAX_ATTEMPTS times.
@@ -121,6 +134,24 @@ func _drop_failing(ms: MapState) -> void:
 			ms.pending.erase(m)
 			ms.attempts.erase(m)
 
+
+## Settles a batch whose upload went through. A mega tile that was drawn leaves the queue. A mega tile
+## the renderer could not draw (it is in `failed`) stays queued: it gets a retry cooldown and its
+## failure count grows, so it is drawn again on a later cycle instead of being forgotten until its
+## chunks change again. Unlike attempts, the count never drops the tile; it is only kept for the log
+## and the saved state, and cleared by the first draw that succeeds.
+func _settle_group(ms: MapState, group: Array, failed: Array, reasons: Dictionary, done_at: float) -> void:
+	for m in group:
+		if failed.has(m):
+			ms.fails[m] = int(ms.fails.get(m, 0)) + 1
+			ms.cooldown_until[m] = done_at + maxf(mega_cooldown, 60.0)
+			Term.say("map %d: mega tile %s could not be rendered (%s); kept pending for retry (failure %d)" % [ms.def.id, m, reasons.get(m, ""), ms.fails[m]])
+			continue
+		ms.pending.erase(m)
+		ms.heat.erase(m)
+		ms.fails.erase(m)
+		if mega_cooldown > 0.0:
+			ms.cooldown_until[m] = done_at + mega_cooldown
 
 ## True when the mega tile may be drawn now: not in its re-render cooldown, or already waiting so long that
 ## the cooldown no longer applies (an old tile is never held back forever).
@@ -386,11 +417,7 @@ func _work_one_group() -> bool:
 		_save(ms)
 		return false
 	var done_at := Time.get_unix_time_from_system()
-	for m in group:
-		ms.pending.erase(m)
-		ms.heat.erase(m)
-		if mega_cooldown > 0.0:
-			ms.cooldown_until[m] = done_at + mega_cooldown
+	_settle_group(ms, group, pool.last_failed, pool.last_failed_reasons, done_at)
 	_save(ms)
 	Term.say("map %d: megas %s (%d) render %.1fs upload %.1fs | %s" % [ms.def.id, group[0], group.size(), (t1 - t0) / 1000.0, (Time.get_ticks_msec() - t1) / 1000.0, res["text"]])
 	return true

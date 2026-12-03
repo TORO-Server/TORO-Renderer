@@ -17,6 +17,9 @@ var mesher: Mesher
 var device_name := ""
 var min_y := -64
 var max_y := 320
+## Why the most recent failed render() drew nothing: the GPU mesher limit, or chunks that could not
+## be read. A successful draw leaves it alone, so after a split retry it still names the part that failed.
+var last_error := ""
 var front_ccw_vk := false
 var verbose := false
 var probe := PackedInt32Array()
@@ -354,11 +357,13 @@ func render(tx0: int, ty0: int, ntx: int, nty: int) -> Array[Image]:
 	if gpu_mesh:
 		var g := gmesher.mesh(world, chunks, offs, PackedFloat64Array([m[6], m[7], m[8]]), reg.water_tex, reg.lava_tex)
 		if g.get("too_large", false):
+			last_error = "the area exceeds the GPU mesher quad limit"
 			return []
 		if world.unreadable_count() > 0:
 			for r in [g["vf"], g["vi"], g["qchunk"]]:
 				if (r as RID).is_valid():
 					rd.free_rid(r)
+			last_error = "%d chunk(s) could not be read" % world.unreadable_count()
 			push_warning("iso_renderer: %d chunk(s) could not be read; keeping existing tiles" % world.unreadable_count())
 			return []
 		nquads = g["nquads"]
@@ -377,6 +382,7 @@ func render(tx0: int, ty0: int, ntx: int, nty: int) -> Array[Image]:
 			var c := chunks[ci]
 			var mesh = _mesh(c.x, c.y)
 			if world.unreadable_count() > 0:
+				last_error = "%d chunk(s) could not be read" % world.unreadable_count()
 				push_warning("iso_renderer: %d chunk(s) could not be read; keeping existing tiles" % world.unreadable_count())
 				return []
 			if mesh == null or mesh["n"] == 0:

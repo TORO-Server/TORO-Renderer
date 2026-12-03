@@ -178,6 +178,20 @@ static func raw_chunk(rg: PackedByteArray, lx: int, lz: int, region_dir_ := "", 
 	return raw
 
 
+## True when the chunk exists but generation never finished it (its Status is not full). Such a chunk
+## is not a read failure: the game has no finished terrain there yet, so it counts as absent, like a
+## chunk that was never generated. Marking it unreadable instead would fail every draw that needs it
+## (the renderer refuses an area with an unreadable chunk), blanking the finished chunks around it.
+static func _is_proto_chunk(raw: PackedByteArray) -> bool:
+	if raw.is_empty():
+		return false
+	var root := Nbt.parse_chunk(raw)
+	if root.is_empty():
+		return false
+	var status = root.get("Status", "minecraft:full")
+	return status is String and status != "minecraft:full" and status != "full"
+
+
 func clear_cache() -> void:
 	_chunks.clear()
 	_regions.clear()
@@ -213,7 +227,7 @@ func chunk(cx: int, cz: int) -> ChunkData:
 		c = ChunkData.decode(raw, cx, cz, table, registry)
 		stats["chunks"] += 1
 		stats["chunk_ms"] += (Time.get_ticks_usec() - t0) / 1000.0
-	if c == null and has_chunk_entry(hdr, lx, lz):
+	if c == null and has_chunk_entry(hdr, lx, lz) and not _is_proto_chunk(raw):
 		_unreadable[key] = true
 	# A chunk that could not be read or decoded is NOT cached. The world is live: a read can race the
 	# game saving the region file, and pinning that failure would blank the chunk's tiles for the rest
