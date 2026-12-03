@@ -34,6 +34,7 @@ func _initialize() -> void:
 	_test_watch_queue()
 	_test_dirty_feed()
 	_test_watch_flood()
+	_test_watch_render_failures()
 	_test_shot_ordering()
 	_test_api_validation()
 	print("%d checks, %d failed" % [_checks, _fails])
@@ -737,6 +738,44 @@ func _test_watch_queue() -> void:
 	_eq("at the limit it is dropped", ms2.pending.has(b), false)
 	_eq("the others stay", ms2.pending.size(), 2)
 	_eq("no count left", ms2.attempts.is_empty(), true)
+
+
+# --- failed draws stay queued -----------------------------------------------------------------------------
+
+func _test_watch_render_failures() -> void:
+	var state := TMP.path_join("state")
+	DirAccess.make_dir_recursive_absolute(state)
+	DirAccess.remove_absolute(state.path_join("watch-9.json"))  # from an earlier run of these checks
+	var def := MapDef.new()
+	def.id = 9
+	var job := WatchJob.new()
+	_ok("map added", job.add(def, state))
+	var ms: WatchJob.MapState = job.maps[0]
+	var a := Vector2i(5, 5)
+	var b := Vector2i(6, 5)
+	ms.pending[a] = 100.0
+	ms.pending[b] = 100.0
+	var now := 1_000.0
+	job._settle_group(ms, [a, b], [b], {}, now)
+	_eq("a drawn mega tile leaves the queue", ms.pending.has(a), false)
+	_ok("a failed mega tile stays queued", ms.pending.has(b))
+	_eq("the failure is counted", int(ms.fails.get(b, 0)), 1)
+	_ok("a retry cooldown is set", float(ms.cooldown_until.get(b, 0.0)) > now)
+	job._settle_group(ms, [b], [b], {}, now + 10.0)
+	_eq("a repeated failure is counted again", int(ms.fails.get(b, 0)), 2)
+	job._settle_group(ms, [b], [], {}, now + 20.0)
+	_eq("a later success clears the queue entry", ms.pending.has(b), false)
+	_eq("a later success clears the failure count", ms.fails.has(b), false)
+
+	# the failure count is part of the saved state, like the queue itself
+	ms.pending[b] = 200.0
+	ms.fails[b] = 3
+	job._save(ms)
+	var again := WatchJob.new()
+	_ok("map added from the saved state", again.add(def, state))
+	var ms2: WatchJob.MapState = again.maps[0]
+	_eq("a failed mega tile survives a restart", ms2.pending.has(b), true)
+	_eq("the failure count survives a restart", int(ms2.fails.get(b, 0)), 3)
 
 
 # --- dirty feed (block-change events) ----------------------------------------------------------------------------
