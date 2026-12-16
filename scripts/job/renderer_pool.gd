@@ -3,8 +3,8 @@ extends RefCounted
 ## Everything the GPU side needs, set up once per process: one RenderingDevice, the block models and block table, and
 ## one IsoRenderer per (perspective, region directory).
 
-## Rectangles at most this many tiles wide on both axes are not split further after a failed draw.
-const MIN_SPLIT := 4
+## Rectangles at most this many tiles wide on both axes are not split further into smaller tile rectangles.
+const MIN_SPLIT := 1
 
 var rd: RenderingDevice
 var reg: StateRegistry
@@ -91,9 +91,17 @@ func render_megas(iso: IsoRenderer, megas: Array[Vector2i], mega: int, min_y: in
 
 ## Draws the tile rectangle [tx0, tx0+w) x [ty0, ty0+h) into tiles; false when some part of it could
 ## not be drawn even at the smallest split size. A rectangle that does not draw is split in half per
-## axis (an axis of MIN_SPLIT tiles or fewer is not split) and each part is tried on its own.
+## axis down to MIN_SPLIT x MIN_SPLIT, and only at the smallest tile size may the renderer fall back
+## to chunk batching, keeping exact per-tile translucent sorting whenever possible.
 func _render_rect(iso: IsoRenderer, tx0: int, ty0: int, w: int, h: int, tiles: Dictionary) -> bool:
+	var prev_split := iso.allow_chunk_split
+	var prev_suppress := iso._suppress_too_large_warning
+	var at_min := (w <= MIN_SPLIT and h <= MIN_SPLIT)
+	iso.allow_chunk_split = at_min
+	iso._suppress_too_large_warning = not at_min
 	var images := iso.render(tx0, ty0, w, h)
+	iso.allow_chunk_split = prev_split
+	iso._suppress_too_large_warning = prev_suppress
 	if not images.is_empty():
 		var i := 0
 		for ty in h:

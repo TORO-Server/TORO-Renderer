@@ -37,6 +37,7 @@ func _initialize() -> void:
 	_test_watch_render_failures()
 	_test_shot_ordering()
 	_test_api_validation()
+	_test_split_and_chunk_order()
 	print("%d checks, %d failed" % [_checks, _fails])
 	quit(1 if _fails > 0 else 0)
 
@@ -777,6 +778,45 @@ func _test_watch_render_failures() -> void:
 	_eq("a failed mega tile survives a restart", ms2.pending.has(b), true)
 	_eq("the failure count survives a restart", int(ms2.fails.get(b, 0)), 3)
 
+	# render failure backoff ignores stale_after, grows exponentially, and retires to dead-letter at max_render_fails
+	ms2.pending[b] = now - again.stale_after - 100.0
+	ms2.cooldown_until[b] = now + 240.0
+	_eq("render-failure backoff is not bypassed by stale_after", again._eligible(ms2, b, now), false)
+	_ok("failing mega loses stale priority boost", again._rank(ms2, b, ms2.pending[b], now) > -1e11)
+	_eq("eligible once backoff expires", again._eligible(ms2, b, now + 240.0), true)
+
+	again.max_render_fails = 5
+	again.mega_cooldown = 240.0
+	ms2.fails[b] = 1
+	again._settle_group(ms2, [b], [b], {b: "quad limit"}, now + 300.0)
+	_eq("second failure increments count", int(ms2.fails.get(b, 0)), 2)
+	_eq("exponential backoff doubles cooldown on second failure", float(ms2.cooldown_until.get(b, 0.0)), now + 300.0 + 480.0)
+	again._settle_group(ms2, [b], [b], {b: "quad limit"}, now + 1000.0)
+	again._settle_group(ms2, [b], [b], {b: "quad limit"}, now + 2000.0)
+	_eq("below max_render_fails stays pending", ms2.pending.has(b), true)
+	again._settle_group(ms2, [b], [b], {b: "quad limit"}, now + 3000.0)
+	_eq("at max_render_fails drops from pending", ms2.pending.has(b), false)
+	_eq("at max_render_fails clears fails", ms2.fails.has(b), false)
+	_eq("at max_render_fails clears cooldown", ms2.cooldown_until.has(b), false)
+	_ok("at max_render_fails records dead-letter", ms2.dead.has(b))
+	_eq("dead-letter keeps failure count", int(ms2.dead[b]["fails"]), 5)
+	_eq("dead-letter keeps reason", str(ms2.dead[b]["reason"]), "quad limit")
+
+	# dead-letter prevents automatic re-queueing and survives restart
+	ms2.def.persp_name = "iso_S_90_lowres"
+	ms2.persp = ms2.def.persp()
+	var dead_chunk := Vector2i(b.x * 16, -b.y * 16 - 1)
+	var before_offer := ms2.pending.size()
+	again._offer(ms2, [dead_chunk] as Array[Vector2i], now + 4000.0, false)
+	_eq("dead-letter mega is not re-queued by _offer", ms2.pending.has(b), false)
+	_ok("non-dead neighbours may still queue if touched", ms2.pending.size() >= before_offer)
+	again._save(ms2)
+	var third := WatchJob.new()
+	_ok("dead-letter map loads after restart", third.add(def, state))
+	var ms3: WatchJob.MapState = third.maps[0]
+	_ok("dead-letter entry survives restart", ms3.dead.has(b))
+	_eq("dead-letter reason survives restart", str(ms3.dead[b]["reason"]), "quad limit")
+
 
 # --- dirty feed (block-change events) ----------------------------------------------------------------------------
 
@@ -926,3 +966,14 @@ func _test_api_validation() -> void:
 	_eq("excessive distance rejected", api._render({"map": "main", "width": 64, "height": 64, "camera": {"distance": 5000}})["status"], 400)
 	_eq("bad adjust_height type rejected", api._render({"map": "main", "width": 64, "height": 64, "adjust_height": "yes"})["status"], 400)
 	_eq("bad camera type rejected", api._render({"map": "main", "width": 64, "height": 64, "camera": "bad"})["status"], 400)
+
+
+func _test_split_and_chunk_order() -> void:
+	_eq("RendererPool splits down to 1x1 tiles", RendererPool.MIN_SPLIT, 1)
+	var iso := IsoRenderer.new()
+	iso.persp = Persp.by_name("iso_SE_30_hires")
+	var far_c := Vector2i(-10, -10)
+	var mid_c := Vector2i(0, 0)
+	var near_c := Vector2i(10, 10)
+	var ordered := iso._sort_chunks_back_to_front([near_c, far_c, mid_c] as Array[Vector2i])
+	_eq("chunks ordered back to front for orthographic split", ordered, [far_c, mid_c, near_c])

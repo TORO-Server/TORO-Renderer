@@ -21,11 +21,13 @@ extends RefCounted
 ## cannot keep the container in a crash loop. The tile is queued again the next time its chunks change.
 ##
 ## A draw that returns without drawing (quad limit, chunks that could not be read) is a different case: the process is
-## fine, so the mega tile stays in the queue with a retry cooldown and a failure count, and is drawn again on a later
-## cycle for as long as it keeps failing. It is never treated as done, which is what used to leave tiles stale until
-## their chunks happened to change again.
+## fine, so the mega tile stays in the queue with an exponential retry cooldown and a failure count, and is drawn again
+## on a later cycle (ignoring --stale-after-queue while backing off). After max_render_fails consecutive render failures
+## it is moved out of pending into the saved dead-letter map so a permanently failing area cannot spin in a retry loop.
 
 const MAX_ATTEMPTS := 3
+const MAX_RENDER_FAILS := 5
+const MAX_RETRY_COOLDOWN := 3600.0
 ## A mega tile offered again at least this many times while queued counts as hot.
 const HOT_HEAT := 3
 ## Rank penalty per heat: one heat pushes a mega about this many mega tiles away from the players.
@@ -50,6 +52,8 @@ class MapState:
 	var heat := {}
 	## Vector2i -> consecutive times drawing it returned without drawing (it stays in pending; see _settle_group)
 	var fails := {}
+	## Vector2i -> {"fails": int, "at": float, "reason": String} for mega tiles retired after max_render_fails
+	var dead := {}
 	var path := ""
 
 var maps: Array[MapState] = []
@@ -67,6 +71,8 @@ var max_megas := 4
 var stale_after := 600.0
 ## Seconds a rendered mega tile waits before events may have it drawn again (0 disables the cooldown).
 var mega_cooldown := 240.0
+## Consecutive render failures before a mega tile moves to the dead-letter set (0 disables retirement).
+var max_render_fails := MAX_RENDER_FAILS
 ## A map with at least this many pending mega tiles is worked off in row order (0 disables).
 var bbox_threshold := 256
 ## true: one scan and at most one batch, then return (tests)
@@ -99,6 +105,13 @@ func add(def: MapDef, state_dir: String) -> bool:
 				ms.heat[Vector2i(int(e[0]), int(e[1]))] = int(e[2])
 			for e in st.get("fails", []):
 				ms.fails[Vector2i(int(e[0]), int(e[1]))] = int(e[2])
+			for e in st.get("dead", []):
+				if e is Array and e.size() >= 2:
+					ms.dead[Vector2i(int(e[0]), int(e[1]))] = {
+						"fails": int(e[2]) if e.size() > 2 else max_render_fails,
+						"at": float(e[3]) if e.size() > 3 else 0.0,
+						"reason": str(e[4]) if e.size() > 4 else "",
+					}
 	maps.append(ms)
 	return true
 
@@ -119,11 +132,15 @@ func _save(ms: MapState) -> void:
 	for m: Vector2i in ms.fails:
 		if int(ms.fails[m]) > 0:
 			fails.append([m.x, m.y, ms.fails[m]])
+	var dead := []
+	for m: Vector2i in ms.dead:
+		var info: Dictionary = ms.dead[m]
+		dead.append([m.x, m.y, int(info.get("fails", max_render_fails)), float(info.get("at", 0.0)), str(info.get("reason", ""))])
 	var f := FileAccess.open(ms.path, FileAccess.WRITE)
 	if f == null:
 		push_warning("cannot write %s" % ms.path)
 		return
-	f.store_string(JSON.stringify({"since": ms.since, "pending": pend, "cooldown": cool, "heat": heat, "fails": fails}))
+	f.store_string(JSON.stringify({"since": ms.since, "pending": pend, "cooldown": cool, "heat": heat, "fails": fails, "dead": dead}))
 
 
 ## Forgets the mega tiles that already took the process down MAX_ATTEMPTS times.
@@ -136,26 +153,40 @@ func _drop_failing(ms: MapState) -> void:
 
 
 ## Settles a batch whose upload went through. A mega tile that was drawn leaves the queue. A mega tile
-## the renderer could not draw (it is in `failed`) stays queued: it gets a retry cooldown and its
-## failure count grows, so it is drawn again on a later cycle instead of being forgotten until its
-## chunks change again. Unlike attempts, the count never drops the tile; it is only kept for the log
-## and the saved state, and cleared by the first draw that succeeds.
+## the renderer could not draw (it is in `failed`) stays queued with an exponential retry cooldown and its
+## failure count grows; once it reaches max_render_fails it is retired to `dead` so it cannot spin forever.
 func _settle_group(ms: MapState, group: Array, failed: Array, reasons: Dictionary, done_at: float) -> void:
 	for m in group:
 		if failed.has(m):
-			ms.fails[m] = int(ms.fails.get(m, 0)) + 1
-			ms.cooldown_until[m] = done_at + maxf(mega_cooldown, 60.0)
-			Term.say("map %d: mega tile %s could not be rendered (%s); kept pending for retry (failure %d)" % [ms.def.id, m, reasons.get(m, ""), ms.fails[m]])
+			var n := int(ms.fails.get(m, 0)) + 1
+			var reason := str(reasons.get(m, ""))
+			if max_render_fails > 0 and n >= max_render_fails:
+				ms.dead[m] = {"fails": n, "at": done_at, "reason": reason}
+				ms.pending.erase(m)
+				ms.heat.erase(m)
+				ms.cooldown_until.erase(m)
+				ms.fails.erase(m)
+				Term.say("map %d: giving up on mega tile %s after %d render failures (%s); moved to dead-letter" % [ms.def.id, m, n, reason])
+				continue
+			ms.fails[m] = n
+			var base_cd := maxf(mega_cooldown, 60.0)
+			var cd := minf(base_cd * float(1 << mini(n - 1, 4)), MAX_RETRY_COOLDOWN)
+			ms.cooldown_until[m] = done_at + cd
+			Term.say("map %d: mega tile %s could not be rendered (%s); kept pending for retry in %.0fs (failure %d/%d)" % [ms.def.id, m, reason, cd, n, max_render_fails])
 			continue
 		ms.pending.erase(m)
 		ms.heat.erase(m)
 		ms.fails.erase(m)
+		ms.dead.erase(m)
 		if mega_cooldown > 0.0:
 			ms.cooldown_until[m] = done_at + mega_cooldown
 
 ## True when the mega tile may be drawn now: not in its re-render cooldown, or already waiting so long that
-## the cooldown no longer applies (an old tile is never held back forever).
+## the cooldown no longer applies (an old tile is never held back forever by flood control; render-failure
+## backoff always waits out its cooldown).
 func _eligible(ms: MapState, m: Vector2i, now: float) -> bool:
+	if int(ms.fails.get(m, 0)) > 0:
+		return float(ms.cooldown_until.get(m, 0.0)) <= now
 	if now - float(ms.pending[m]) > stale_after:
 		return true
 	return float(ms.cooldown_until.get(m, 0.0)) <= now
@@ -251,6 +282,8 @@ func _offer(ms: MapState, chunks: Array[Vector2i], now: float, count_heat: bool)
 	var fresh := AnvilChanges.megas_of(chunks, ms.persp, ms.def.min_y, ms.def.max_y, ms.def.mega)
 	var added := 0
 	for m in fresh:
+		if ms.dead.has(m):
+			continue
 		if ms.pending.has(m):
 			if count_heat:
 				ms.heat[m] = int(ms.heat.get(m, 0)) + 1
@@ -297,7 +330,7 @@ func _drain_dirty(now: float) -> void:
 
 ## smaller = sooner
 func _rank(ms: MapState, m: Vector2i, queued: float, now: float) -> float:
-	if now - queued > stale_after:
+	if int(ms.fails.get(m, 0)) == 0 and now - queued > stale_after:
 		return -1e12 + queued
 	var best := 1e9
 	if feed != null:

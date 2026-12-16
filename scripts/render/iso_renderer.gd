@@ -25,6 +25,9 @@ var verbose := false
 var probe := PackedInt32Array()
 ## true: chunks are meshed by shaders/mesh_chunks.glsl; false: CPU reference mesher (scripts/mesher.gd)
 var gpu_mesh := true
+## true: when a single GPU mesh exceeds quad/target limits, split chunks back-to-front across multiple passes
+var allow_chunk_split := true
+var _suppress_too_large_warning := false
 var gmesher: GpuMesher
 
 var _shader := RID()
@@ -312,6 +315,96 @@ static func _f32_key(v: float, seq: int) -> int:
 	return (b << 31) | seq
 
 
+func _chunk_offs(chunks: Array[Vector2i], x0: float, y0: float, zref: float) -> PackedFloat32Array:
+	var m := persp.w2m
+	var offs := PackedFloat32Array()
+	for c in chunks:
+		var bx := c.x * 16.0
+		var bz := c.y * 16.0
+		offs.append(m[0] * bx + m[2] * bz - x0)
+		offs.append(m[3] * bx + m[5] * bz - y0)
+		offs.append(m[6] * bx + m[8] * bz - zref)
+		offs.append(0.0)
+	return offs
+
+
+func _sort_chunks_back_to_front(chunks: Array[Vector2i]) -> Array[Vector2i]:
+	var m := persp.w2m
+	var ordered: Array[Vector2i] = chunks.duplicate()
+	ordered.sort_custom(func(a: Vector2i, b: Vector2i) -> bool:
+		var za := m[6] * (a.x * 16.0 + 8.0) + m[8] * (a.y * 16.0 + 8.0)
+		var zb := m[6] * (b.x * 16.0 + 8.0) + m[8] * (b.y * 16.0 + 8.0)
+		if za != zb:
+			return za < zb
+		return a.y < b.y or (a.y == b.y and a.x < b.x)
+	)
+	return ordered
+
+
+func _free_mesh(g: Dictionary) -> void:
+	for k in ["vf", "vi", "qchunk"]:
+		var r = g.get(k, RID())
+		if r is RID and r.is_valid():
+			rd.free_rid(r)
+
+
+func _slice_tiles(img_bytes: PackedByteArray, w: int, h: int, ntx: int, nty: int) -> Array[Image]:
+	var full := Image.create_from_data(w, h, false, Image.FORMAT_RGBA8, img_bytes)
+	var tiles: Array[Image] = []
+	for ty in nty:
+		for tx in ntx:
+			tiles.append(full.get_region(Rect2i(tx * TILE, (nty - 1 - ty) * TILE, TILE, TILE)))
+	return tiles
+
+
+func _render_chunk_batches(w: int, h: int, x0: float, y0: float, zref: float, zhalf: float, chunks: Array[Vector2i]) -> PackedByteArray:
+	var m := persp.w2m
+	var row2 := PackedFloat64Array([m[6], m[7], m[8]])
+	var ordered := _sort_chunks_back_to_front(chunks)
+	var queue: Array = []
+	var initial_batch := mini(GpuMesher.MAX_TARGETS_PER_MESH, maxi(1, ordered.size() / 2))
+	for i in range(0, ordered.size(), initial_batch):
+		queue.append(ordered.slice(i, mini(i + initial_batch, ordered.size())))
+	var fbd := _get_fb(w, h)
+	var cleared := false
+	while not queue.is_empty():
+		var batch: Array[Vector2i] = queue.pop_front()
+		var boffs := _chunk_offs(batch, x0, y0, zref)
+		var prev_warn := gmesher.warn_too_large
+		gmesher.warn_too_large = (batch.size() <= 1)
+		var g := gmesher.mesh(world, batch, boffs, row2, reg.water_tex, reg.lava_tex)
+		gmesher.warn_too_large = prev_warn
+		if world.unreadable_count() > 0:
+			_free_mesh(g)
+			last_error = "%d chunk(s) could not be read" % world.unreadable_count()
+			push_warning("iso_renderer: %d chunk(s) could not be read; keeping existing tiles" % world.unreadable_count())
+			return PackedByteArray()
+		if g.get("too_large", false):
+			if batch.size() > 1:
+				var mid := batch.size() / 2
+				queue.push_front(batch.slice(mid))
+				queue.push_front(batch.slice(0, mid))
+				continue
+			last_error = "the area exceeds the GPU mesher quad limit"
+			return PackedByteArray()
+		var nq: int = g["nquads"]
+		timing["quads"] += nq
+		if nq == 0:
+			continue
+		var border := _sort_translucent(g["trans"], batch)
+		var t1 := Time.get_ticks_usec()
+		_draw_pass(fbd, w, h, g["vf"], g["vi"], g["qchunk"], boffs, border, nq, zhalf, not cleared)
+		timing["gpu_ms"] += (Time.get_ticks_usec() - t1) / 1000.0
+		cleared = true
+	if not cleared:
+		var dl := rd.draw_list_begin(fbd["fb"], RenderingDevice.DRAW_CLEAR_COLOR_ALL | RenderingDevice.DRAW_CLEAR_DEPTH, PackedColorArray([Color(0, 0, 0, 0)]), 0.0)
+		rd.draw_list_end()
+	var t_fin := Time.get_ticks_usec()
+	var bytes := _finish_pass(fbd, w, h)
+	timing["gpu_ms"] += (Time.get_ticks_usec() - t_fin) / 1000.0
+	return bytes
+
+
 ## Renders tiles [tx0, tx0+ntx) x [ty0, ty0+nty); one RGBA8 Image per tile, row-major (ty then tx).
 ## Empty when the area could not be drawn: not the same as blank tiles, which delete their rows.
 func render(tx0: int, ty0: int, ntx: int, nty: int) -> Array[Image]:
@@ -341,31 +434,31 @@ func render(tx0: int, ty0: int, ntx: int, nty: int) -> Array[Image]:
 	var zref := (zlo + zhi) * 0.5
 	var zhalf := (zhi - zlo) * 0.5 + 4.0
 	# map-space offset of every chunk origin (double precision here, float32 on the GPU): xyz, 0
-	var offs := PackedFloat32Array()
-	for c in chunks:
-		var bx := c.x * 16.0
-		var bz := c.y * 16.0
-		offs.append(m[0] * bx + m[2] * bz - x0)
-		offs.append(m[3] * bx + m[5] * bz - y0)
-		offs.append(m[6] * bx + m[8] * bz - zref)
-		offs.append(0.0)
+	var offs := _chunk_offs(chunks, x0, y0, zref)
 	var b_vf := RID()
 	var b_vi := RID()
 	var b_qc := RID()
 	var nquads := 0
 	var order := PackedInt32Array()
 	if gpu_mesh:
+		var prev_warn := gmesher.warn_too_large
+		gmesher.warn_too_large = not allow_chunk_split and not _suppress_too_large_warning
 		var g := gmesher.mesh(world, chunks, offs, PackedFloat64Array([m[6], m[7], m[8]]), reg.water_tex, reg.lava_tex)
-		if g.get("too_large", false):
-			last_error = "the area exceeds the GPU mesher quad limit"
-			return []
+		gmesher.warn_too_large = prev_warn
 		if world.unreadable_count() > 0:
-			for r in [g["vf"], g["vi"], g["qchunk"]]:
-				if (r as RID).is_valid():
-					rd.free_rid(r)
+			_free_mesh(g)
 			last_error = "%d chunk(s) could not be read" % world.unreadable_count()
 			push_warning("iso_renderer: %d chunk(s) could not be read; keeping existing tiles" % world.unreadable_count())
 			return []
+		if g.get("too_large", false):
+			if not allow_chunk_split or chunks.size() <= 1:
+				last_error = "the area exceeds the GPU mesher quad limit"
+				return []
+			timing["gather_ms"] += (Time.get_ticks_usec() - t0) / 1000.0
+			var split_bytes := _render_chunk_batches(w, h, x0, y0, zref, zhalf, chunks)
+			if split_bytes.is_empty():
+				return []
+			return _slice_tiles(split_bytes, w, h, ntx, nty)
 		nquads = g["nquads"]
 		b_vf = g["vf"]
 		b_vi = g["vi"]
@@ -433,12 +526,7 @@ func render(tx0: int, ty0: int, ntx: int, nty: int) -> Array[Image]:
 	var t1 := Time.get_ticks_usec()
 	var img_bytes := _draw(w, h, b_vf, b_vi, b_qc, offs, order, nquads, zhalf)
 	timing["gpu_ms"] += (Time.get_ticks_usec() - t1) / 1000.0
-	var full := Image.create_from_data(w, h, false, Image.FORMAT_RGBA8, img_bytes)
-	var tiles: Array[Image] = []
-	for ty in nty:
-		for tx in ntx:
-			tiles.append(full.get_region(Rect2i(tx * TILE, (nty - 1 - ty) * TILE, TILE, TILE)))
-	return tiles
+	return _slice_tiles(img_bytes, w, h, ntx, nty)
 
 
 ## Debug: meshes one chunk with both meshers and reports quads that differ (position-keyed multiset comparison).
@@ -598,6 +686,11 @@ func _probe_pixel(px: int, py: int, w: int, h: int, b_vf: RID, b_vi: RID, b_qc: 
 ## Rasterises the quad buffers (ownership of b_vf/b_vi/b_qc passes to this call) and returns the un-premultiplied RGBA image.
 func _draw(w: int, h: int, b_vf: RID, b_vi: RID, b_qc: RID, offs: PackedFloat32Array, order: PackedInt32Array, nquads: int, zhalf: float) -> PackedByteArray:
 	var fbd := _get_fb(w, h)
+	_draw_pass(fbd, w, h, b_vf, b_vi, b_qc, offs, order, nquads, zhalf, true)
+	return _finish_pass(fbd, w, h)
+
+
+func _draw_pass(fbd: Dictionary, w: int, h: int, b_vf: RID, b_vi: RID, b_qc: RID, offs: PackedFloat32Array, order: PackedInt32Array, nquads: int, zhalf: float, clear: bool) -> void:
 	var u := PackedFloat32Array()
 	var mm := persp.w2m
 	u.append_array(PackedFloat32Array([mm[0], mm[1], mm[2], 0.0, mm[3], mm[4], mm[5], 0.0, mm[6], mm[7], mm[8], 0.0]))
@@ -618,12 +711,9 @@ func _draw(w: int, h: int, b_vf: RID, b_vi: RID, b_qc: RID, offs: PackedFloat32A
 		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 5, [b_order]),
 		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 6, [b_qc]),
 	], _shader, 0)
-	var out_buf := rd.storage_buffer_create(w * h * 4)
-	var fin_set := rd.uniform_set_create([
-		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, [_sampler, fbd["color"]]),
-		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 1, [out_buf]),
-	], _finish_shader, 0)
-	var dl := rd.draw_list_begin(fbd["fb"], RenderingDevice.DRAW_CLEAR_COLOR_ALL | RenderingDevice.DRAW_CLEAR_DEPTH, PackedColorArray([Color(0, 0, 0, 0)]), 0.0)
+	var flags := (RenderingDevice.DRAW_CLEAR_COLOR_ALL | RenderingDevice.DRAW_CLEAR_DEPTH) if clear else 0
+	var clear_cols := PackedColorArray([Color(0, 0, 0, 0)]) if clear else PackedColorArray()
+	var dl := rd.draw_list_begin(fbd["fb"], flags, clear_cols, 0.0)
 	if nquads > 0:
 		rd.draw_list_bind_uniform_set(dl, uset, 0)
 		rd.draw_list_bind_render_pipeline(dl, _pipe_opaque)
@@ -632,6 +722,18 @@ func _draw(w: int, h: int, b_vf: RID, b_vi: RID, b_qc: RID, offs: PackedFloat32A
 			rd.draw_list_bind_render_pipeline(dl, _pipe_trans)
 			rd.draw_list_draw(dl, false, 1, order.size() * 6)
 	rd.draw_list_end()
+	rd.submit()
+	rd.sync()
+	for r in [uset, b_order, b_off, b_qc, b_vi, b_vf, ubuf]:
+		rd.free_rid(r)
+
+
+func _finish_pass(fbd: Dictionary, w: int, h: int) -> PackedByteArray:
+	var out_buf := rd.storage_buffer_create(w * h * 4)
+	var fin_set := rd.uniform_set_create([
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, [_sampler, fbd["color"]]),
+		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 1, [out_buf]),
+	], _finish_shader, 0)
 	var pc := PackedInt32Array([w, h, 0, 0]).to_byte_array()
 	var cl := rd.compute_list_begin()
 	rd.compute_list_bind_compute_pipeline(cl, _finish_pipe)
@@ -642,7 +744,7 @@ func _draw(w: int, h: int, b_vf: RID, b_vi: RID, b_qc: RID, offs: PackedFloat32A
 	rd.submit()
 	rd.sync()
 	var bytes := rd.buffer_get_data(out_buf)
-	for r in [fin_set, uset, out_buf, b_order, b_off, b_qc, b_vi, b_vf, ubuf]:
+	for r in [fin_set, out_buf]:
 		rd.free_rid(r)
 	return bytes
 

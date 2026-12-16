@@ -22,6 +22,7 @@ var _n_biomes := 0
 var _tables := {}
 var _table_bufs: Array[RID] = []
 var _tables_count := -1
+var warn_too_large := true
 var timing := {"pack_ms": 0.0, "mesh_ms": 0.0}
 
 
@@ -82,7 +83,8 @@ func mesh(world: WorldReader, targets: Array[Vector2i], offs: PackedFloat32Array
 	if targets.is_empty():
 		return out
 	if targets.size() > MAX_TARGETS_PER_MESH:
-		push_warning("GPU mesher: %d targets exceeds per-dispatch limit %d" % [targets.size(), MAX_TARGETS_PER_MESH])
+		if warn_too_large:
+			push_warning("GPU mesher: %d targets exceeds per-dispatch limit %d" % [targets.size(), MAX_TARGETS_PER_MESH])
 		out["too_large"] = true
 		return out
 	var t0 := Time.get_ticks_usec()
@@ -128,7 +130,8 @@ func mesh(world: WorldReader, targets: Array[Vector2i], offs: PackedFloat32Array
 	var overflow0 := cnt0.decode_u32(8)
 	rd.free_rid(uset)
 	if overflow0 != 0 or nq > MAX_QUADS or nt > MAX_TRANSLUCENT_QUADS:
-		push_warning("GPU mesher: %d quads / %d translucent (overflow=%d) exceeds limit (%d / %d)" % [nq, nt, overflow0, MAX_QUADS, MAX_TRANSLUCENT_QUADS])
+		if warn_too_large:
+			push_warning("GPU mesher: %d quads / %d translucent (overflow=%d) exceeds limit (%d / %d)" % [nq, nt, overflow0, MAX_QUADS, MAX_TRANSLUCENT_QUADS])
 		for r in temp + [b_targets, b_offs, b_counters, dummy]:
 			rd.free_rid(r)
 		out["too_large"] = true

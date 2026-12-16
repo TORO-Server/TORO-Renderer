@@ -81,6 +81,7 @@ godot --path . -s scripts/main.gd -- <コマンド> [--オプション 値] [--�
 | `--max-megas N` | 4 | 1 バッチのメガタイル数 |
 | `--stale-after-queue S` | 600 | この秒数より長く待った分を最優先にする |
 | `--mega-cooldown S` | 240 | 描いたメガタイルを再び描けるようになるまでの秒数（洪水制御。0 で無効） |
+| `--max-render-fails N` | 5 | 描画失敗がこの回数に達したメガタイルを待ち行列から外し `dead` へ記録する（0 で無効） |
 | `--bbox-threshold N` | 256 | 待ち行列がこの数以上になったマップは、優先順位ではなく範囲内の行順に処理する（0 で無効） |
 | `--dirty-port N` | 0 | ゲームサーバー（TORO-Core の map-dirty）からのブロック変更イベントを受ける WebSocket のポート。0 で無効 |
 | `--dirty-token-file F` |  | イベントの token を読むファイル（環境変数 `TORO_DIRTY_TOKEN` が優先）。`--dirty-port` と token の両方がそろったときだけ受ける |
