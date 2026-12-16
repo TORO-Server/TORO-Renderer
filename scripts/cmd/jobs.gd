@@ -45,7 +45,7 @@ static func run(args: Args) -> int:
 
 
 ## `watch --config maps.json [--map-id N,...] [--interval S] [--max-megas N] [--max-load L] [--stale-after S] [--once]`
-##      [--mega-cooldown S] [--bbox-threshold N] [--dirty-port N] [--dirty-token-file F] [--api-port N]`
+##      [--mega-cooldown S] [--max-render-fails N] [--bbox-threshold N] [--dirty-port N] [--dirty-token-file F] [--api-port N]`
 ## Resident updater for every map of the config. The dirty feed (block-change events from the game server)
 ## listens only when both a port and a token are set: the token comes from TORO_DIRTY_TOKEN or the file.
 static func watch(args: Args) -> int:
@@ -68,6 +68,7 @@ static func watch(args: Args) -> int:
 	job.max_megas = args.integer("max-megas", 4)
 	job.stale_after = args.number("stale-after-queue", 600.0)
 	job.mega_cooldown = args.number("mega-cooldown", 240.0)
+	job.max_render_fails = args.integer("max-render-fails", WatchJob.MAX_RENDER_FAILS)
 	job.bbox_threshold = args.integer("bbox-threshold", 256)
 	job.once = args.flag("once")
 	var dirty_port := args.integer("dirty-port", 0)
