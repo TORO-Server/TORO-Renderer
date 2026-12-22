@@ -18,7 +18,6 @@ const OUTBOUND_BUFFER_BYTES := 65_535
 const MAX_QUEUED_PACKETS := 64
 const HEARTBEAT_SEC := 15.0
 const AUTH_MSEC := 10_000
-const AUTH_IDLE_MSEC := 1_800_000
 ## A peer that stays in STATE_CLOSING longer than this is dropped: it never finished its close
 ## handshake, and left alone it would hold one of the MAX_CLIENTS slots forever.
 const CLOSING_MSEC := 5_000
@@ -70,7 +69,7 @@ func poll() -> void:
 		peer.heartbeat_interval = HEARTBEAT_SEC
 		if peer.accept_stream(_server.take_connection()) != OK:
 			continue
-		_clients.append({"peer": peer, "authed": false, "deadline": now + AUTH_MSEC, "last_rx": now, "closing_since": 0})
+		_clients.append({"peer": peer, "authed": false, "deadline": now + AUTH_MSEC, "closing_since": 0})
 	var alive: Array = []
 	for c in _clients:
 		var peer: WebSocketPeer = c["peer"]
@@ -79,13 +78,9 @@ func poll() -> void:
 			WebSocketPeer.STATE_OPEN:
 				c["closing_since"] = 0
 				while peer.get_available_packet_count() > 0:
-					c["last_rx"] = now
 					_message(c, peer.get_packet().get_string_from_utf8())
 				if not c["authed"] and now > int(c["deadline"]):
 					peer.close(1008, "auth timeout")
-					c["closing_since"] = now
-				elif c["authed"] and now - int(c.get("last_rx", now)) > AUTH_IDLE_MSEC:
-					peer.close(1000, "idle")
 					c["closing_since"] = now
 				alive.append(c)
 			WebSocketPeer.STATE_CONNECTING:
